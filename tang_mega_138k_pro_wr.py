@@ -149,6 +149,7 @@ class BaseSoC(SoCMini):
         main_center    = 1 << 20,
         main_shift     = 1,
         main_pll       = "A",
+        fabric_align   = False,
     ):
         if wr_cpu_type not in WR_CPU_CORE_TYPES:
             raise ValueError(f"Unsupported WR CPU: {wr_cpu_type}")
@@ -219,7 +220,7 @@ class BaseSoC(SoCMini):
         ]
 
         # White Rabbit -----------------------------------------------------------------------------
-        self.phy = GW5WRPHY(platform, lane=sfp)
+        self.phy = GW5WRPHY(platform, lane=sfp, fabric_align=fabric_align)
         pads = platform.request("sfp", sfp)
         cpu_kwargs = {}
         if wr_cpu_type == "urv":
@@ -469,6 +470,8 @@ def main():
         help="MS5351 PLL feeding the SerDes reference multisynths (default: A).")
     parser.add_argument("--main-shift", type=int, default=1,
         help="MS5351 codes per main-clock command step, as a power of two (default: 1).")
+    parser.add_argument("--fabric-align", action="store_true",
+        help="Align RX symbols in fabric and report the bit slip to WR (GTR word aligner off).")
     parser.add_argument("--with-analyzer", action="store_true",
         help="Capture raw and decoded RX symbols with LiteScope.")
     args = parser.parse_args()
@@ -498,6 +501,7 @@ def main():
         main_center    = args.main_center,
         main_shift     = args.main_shift,
         main_pll       = args.main_pll,
+        fabric_align   = args.fabric_align,
     )
     builder = Builder(soc,
         output_dir = args.output_dir,
