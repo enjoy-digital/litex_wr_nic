@@ -419,7 +419,8 @@ def main():
     init_riscv_toolchain()
     check_riscv_toolchain()
     clone_repository()
-    checkout_commit(args.target)
+    if "SKIP_WRPC_SW_CHECKOUT" not in os.environ:
+        checkout_commit(args.target)
     copy_config_file(args.target)
     build_firmware(args.wr_cpu_type, args.read_only_storage, args.pll_trace_decimation,
         args.peripheral_origin)
