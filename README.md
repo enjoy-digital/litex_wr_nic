@@ -48,8 +48,8 @@ features with support for PCIe Precision Time Measurement (PTM). The design enab
 - **LiteX Acorn Baseboard Mini / CLE-215+:** XC7A200T with MMCM tuning and optional GTP TXPI
     tuning. Acorn and SPEC-A7 support WR master and slave operation.
 
-- **HyVision PCIe OPT01 revF:** XC7K70T with GTX PHY and MMCM tuning. Hardware qualification
-    remains necessary.
+- **HyVision PCIe OPT01 revF:** XC7K70T with GTX PHY and MMCM tuning. Console on J7 pins 37/38;
+    see the [board page](doc/hyvision_pcie_opt01_revf.md). Hardware qualification remains necessary.
 
 See [board targets and reproducible builds](doc/boards.md) for the complete target matrix,
 connections, build profiles and qualification limits.
@@ -302,6 +302,13 @@ cd litex_wr_nic/firmware
 Pass `--wr-cpu-type vexriscv` to build the LiteX VexRiscv-compatible profile. It creates distinct
 `spec_a7_wrc_vexriscv.bin`, `.bram`, and `.boot` artifacts, so switching CPU types cannot silently
 reuse firmware built for the other core.
+
+Set `SKIP_WRPC_SW_CHECKOUT=1` to skip the checkout step and keep the `wrpc-sw` clone as it is (for
+example with local changes). Run a first build without it, so the clone is at the pinned commit
+with its submodules and target patches applied.
+
+Similarly, set `SKIP_WR_CORES_CHECK=1` to use the `wr-cores` tree as it is: the gateware build no
+longer checks its revision and submodules against the pinned ones.
 
 The build.py script compiles the firmware using a specific RISC-V toolchain as recommended in the WRPC User Manual ([Section 2.2]
 (https://ohwr.org/project/wr-cores/wikis/uploads/7cf8d2161b6e5fa86348455bbd022196/wrpc-user-manual-v5.0.pdf)).
