@@ -220,7 +220,7 @@ def preflight_wr_cores(root_dir, wr_nic_dir):
     if not state["valid_layout"]:
         raise ValueError(ERR_WR_CORES_STALE_TREE + WR_CORES_INIT_RENAME_HINT)
 
-    if state["expected_sha"] is not None:
+    if state["expected_sha"] is not None and "SKIP_WR_CORES_CHECK" not in os.environ:
         if state["local_sha"] is None:
             raise RuntimeError(ERR_GIT_REV_PARSE_FAILED)
         if state["sha_match"] is False:

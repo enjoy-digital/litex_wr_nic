@@ -30,6 +30,8 @@ def wr_core_init():
             cwd="wr-cores", check=True)
         subprocess.run(["git", "submodule", "update", "--init", "--recursive"],
             cwd="wr-cores", check=True)
+    if "SKIP_WR_CORES_CHECK" in os.environ:
+        return
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"],
         cwd="wr-cores", text=True).strip()
     if revision != WR_CORES_SHA1:
