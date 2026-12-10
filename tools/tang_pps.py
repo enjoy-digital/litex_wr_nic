@@ -190,6 +190,9 @@ def main():
         print(f"{s['count']} edges: mean={s['mean_ps']/1000:.3f} ns, "
               f"spread={s['spread_ps']/1000:.3f} ns, stdev={s['stdev_ps']/1000:.3f} ns, "
               f"invalid WR time={s['invalid']}.")
+    except TimeoutError as error:
+        hint = "is the WR core running?" if args.output else "is a PPS connected to PMOD0 pin 1?"
+        raise SystemExit(f"{error}: {hint}")
     finally:
         bus.close()
 

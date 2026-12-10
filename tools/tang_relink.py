@@ -153,6 +153,8 @@ def main():
             print(f"Warning: {message}")
         if not messages:
             print(f"{args.cycles} cycles: FIFO levels and alignment unchanged.")
+    except TimeoutError as error:
+        raise SystemExit(f"{error}: is the SFP linked to a peer?")
     finally:
         bus.close()
 
