@@ -303,6 +303,13 @@ Pass `--wr-cpu-type vexriscv` to build the LiteX VexRiscv-compatible profile. It
 `spec_a7_wrc_vexriscv.bin`, `.bram`, and `.boot` artifacts, so switching CPU types cannot silently
 reuse firmware built for the other core.
 
+Set `SKIP_WRPC_SW_CHECKOUT=1` to skip the checkout step and keep the `wrpc-sw` clone as it is (for
+example with local changes). Run a first build without it, so the clone is at the pinned commit
+with its submodules and target patches applied.
+
+Similarly, set `SKIP_WR_CORES_CHECK=1` to use the `wr-cores` tree as it is: the gateware build no
+longer checks its revision and submodules against the pinned ones.
+
 The build.py script compiles the firmware using a specific RISC-V toolchain as recommended in the WRPC User Manual ([Section 2.2]
 (https://ohwr.org/project/wr-cores/wikis/uploads/7cf8d2161b6e5fa86348455bbd022196/wrpc-user-manual-v5.0.pdf)).
 If the toolchain is not already installed, build.py will automatically download and use it.
