@@ -9,7 +9,7 @@
 
 """Re-acquire the Tang Mega 138K Pro SerDes link and report its receive-path state.
 
-Each cycle pulses ``phy_control.reset`` (keeping the ``bitslide`` offset), which resets the
+Each cycle pulses ``phy_control.reset`` (keeping the other control fields), which resets the
 SerDes and PCS and forces CDR lock and comma alignment again, waits for ``phy_status`` to report
 the PHY ready, then reports the SerDes FIFO occupancies (``phy_fifo_levels``) and the comma
 alignment acquisitions/losses (``phy_link_events``). A FIFO occupancy that differs between
@@ -69,7 +69,8 @@ class TangPHY:
         return decode_link_events(self.bus.regs.phy_link_events.read())
 
     def reset(self, hold=0.01):
-        control = self.bus.regs.phy_control.read() & CONTROL_BITSLIDE
+        # Keep every other control field (bitslide, its source on fabric-aligned images).
+        control = self.bus.regs.phy_control.read() & ~CONTROL_RESET
         self.bus.regs.phy_control.write(control | CONTROL_RESET)
         time.sleep(hold)
         self.bus.regs.phy_control.write(control)

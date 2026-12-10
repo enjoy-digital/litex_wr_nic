@@ -152,8 +152,8 @@ def test_set_delay_rejects_out_of_range():
 
 class PHYBench:
     """A PHY that re-aligns after each reset; ``fifo`` returns successive FIFO levels."""
-    def __init__(self, fifo_levels, bitslide=3, alignments=1):
-        self.control    = bitslide << 8
+    def __init__(self, fifo_levels, bitslide=3, alignments=1, source=1):
+        self.control    = (source << 12) | (bitslide << 8)
         self.up         = True
         self.aligned    = 10
         self.lost       = 4
@@ -185,12 +185,12 @@ def test_decoders():
     assert relink.delta16(1, 0xffff) == 2
 
 
-def test_relink_keeps_bitslide_and_reports_steady_link():
+def test_relink_keeps_control_fields_and_reports_steady_link():
     bench = PHYBench([(14 << 5) | 2]*3)
     phy   = relink.TangPHY(bench)
     results = [relink.relink(phy, timeout=0.5) for _ in range(3)]
     assert all(r["fifo"] == dict(rx=2, tx=14) and r["aligned"] == 1 and r["lost"] == 1 for r in results)
-    assert bench.controls == [(3 << 8) | 1, 3 << 8]*3
+    assert bench.controls == [(1 << 12) | (3 << 8) | 1, (1 << 12) | (3 << 8)]*3
     assert relink.check(results) == []
 
 
