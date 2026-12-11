@@ -9,9 +9,9 @@ from types import SimpleNamespace
 from migen import *
 from migen.sim import passive
 
-from litex.soc.cores.code_8b10b import K
+from litex.soc.cores.code_8b10b import K, Encoder
 
-from litex_wr_nic.gateware.wr_phy import GW5WRPHY
+from litex_wr_nic.gateware.wr_phy import GW5WRPHY, CommaAligner, gw5_disable_word_align
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -33,6 +33,29 @@ class RawLoopback:
             instance.get_io(f"FABRIC_LANE{n}_CMU_OK_O").eq(reset_n),
             instance.get_io(f"FABRIC_LN{n}_PMA_RX_LOCK_O").eq(reset_n),
             instance.get_io(f"LANE{n}_ALIGN_LINK").eq(reset_n & self.aligned),
+        ]
+        return model
+
+class ShiftedLoopback(RawLoopback):
+    """Raw loopback that delays the bit stream by ``shift`` bits (an unaligned word boundary)."""
+    def __init__(self, lane, shift):
+        super().__init__(lane)
+        self.shift = shift
+
+    def lower(self, instance):
+        model = Module()
+        n     = self.lane
+        rx, tx = instance.get_io(f"FABRIC_LN{n}_RXDATA_O"), instance.get_io(f"FABRIC_LN{n}_TXDATA_I")
+        previous = Signal(10)
+        model.sync.wr_phy_tx += previous.eq(tx[:10])
+        window = Cat(previous, tx[:10])
+        model.comb += [
+            rx.eq(window[10 - self.shift:20 - self.shift] if self.shift else tx[:10]),
+            instance.get_io(f"FABRIC_LN{n}_RX_VLD_OUT").eq(instance.get_io(f"FABRIC_LN{n}_RSTN_I")),
+            instance.get_io(f"LANE{n}_RX_IF_FIFO_EMPTY").eq(~instance.get_io(f"FABRIC_LN{n}_RSTN_I")),
+            instance.get_io(f"FABRIC_LANE{n}_CMU_OK_O").eq(instance.get_io(f"FABRIC_LN{n}_RSTN_I")),
+            instance.get_io(f"FABRIC_LN{n}_PMA_RX_LOCK_O").eq(instance.get_io(f"FABRIC_LN{n}_RSTN_I")),
+            instance.get_io(f"LANE{n}_ALIGN_LINK").eq(0),
         ]
         return model
 
@@ -179,3 +202,112 @@ def test_source_overlays_apply_to_the_pinned_checkout(tmp_path, monkeypatch):
     assert 'async_reg of sync1 : signal is "true"' in text
     assert 'attribute keep of sync1' not in text
     assert 'attribute keep_hierarchy' not in text
+
+
+def aligner_run(shift, symbols):
+    """Feed ``symbols`` (10-bit, bit 0 first) delayed by ``shift`` bits; return (out, cycles, dut)."""
+    dut  = CommaAligner()
+    bits = [0] * shift + [(w >> i) & 1 for w in symbols for i in range(10)]
+    words = [sum(b << i for i, b in enumerate(bits[10*n:10*n + 10])) for n in range(len(bits) // 10)]
+    out = []
+
+    def gen():
+        for n, word in enumerate(words):
+            yield dut.input.eq(word)
+            yield dut.valid.eq(1)
+            yield
+            if (yield dut.output_valid) and (yield dut.aligned):
+                out.append((n, (yield dut.output)))
+        assert (yield dut.position) == shift
+        assert (yield dut.slip) == 9 - shift
+
+    run_simulation(dut, gen())
+    return out
+
+
+def test_comma_aligner_finds_every_offset_and_reports_constant_latency():
+    encoded = []
+    def collect():
+        enc = Encoder(lsb_first=True)
+        stream = [(K(28, 5), 1), (0x50, 0)] * 8 + [(n, 0) for n in range(0, 256, 7)] + [(K(28, 5), 1), (0x50, 0)] * 4
+        def gen():
+            for value, k in stream:
+                yield enc.d[0].eq(value)
+                yield enc.k[0].eq(k)
+                yield
+                encoded.append((yield enc.output[0]))
+            for _ in range(3):
+                yield
+                encoded.append((yield enc.output[0]))
+        run_simulation(enc, gen())
+    collect()
+    encoded = encoded[3:]
+    latencies = set()
+    for shift in range(10):
+        out = aligner_run(shift, encoded)
+        values = [v for _, v in out]
+        # Every aligned symbol is a symbol of the encoded stream, in order.
+        starts = [i for i in range(len(encoded)) if encoded[i:i + len(values)] == values]
+        assert len(starts) == 1
+        start = starts[0]
+        # Symbol m starts at stream bit shift + 10*m and leaves the aligner after input word n.
+        n, _ = out[0]
+        latency_bits = 10 * n - (shift + 10 * start)
+        # WR adds the bitslide to the receive delay: latency minus slip must not depend on shift.
+        latencies.add(latency_bits - (9 - shift))
+    assert len(latencies) == 1
+
+
+def test_fabric_aligned_phy_links_on_unaligned_stream_and_reports_slip():
+    for shift in (0, 3, 9):
+        platform = SimpleNamespace(devicename="GW5AST-138B",
+            toolchain=SimpleNamespace(additional_tcl_commands=[]))
+        dut = GW5WRPHY(platform, fabric_align=True)
+        csr = " ".join(platform.toolchain.additional_tcl_commands)
+        assert "upar_write_driver(0x909068,0x000001FF)" in csr
+        assert "upar_write_driver(0x909068,0x000001FB)" not in csr
+        dut.cd_sys = ClockDomain("sys")
+        seen = []
+
+        @passive
+        def receiver():
+            while True:
+                if not (yield dut.rx_error):
+                    seen.append(((yield dut.rx_data), (yield dut.rx_k)))
+                yield
+
+        def sender():
+            for _ in range(30):
+                yield dut.tx_data.eq(K(28, 5))
+                yield dut.tx_k.eq(1)
+                yield
+                yield dut.tx_data.eq(0x50)
+                yield dut.tx_k.eq(0)
+                yield
+            for value in range(40):
+                yield dut.tx_data.eq(value)
+                yield dut.tx_k.eq(0)
+                yield
+            yield dut.tx_data.eq(K(28, 5))
+            yield dut.tx_k.eq(1)
+            for _ in range(10):
+                yield
+            assert (yield dut.ready)
+            assert (yield dut.aligner.position) == shift
+            assert (yield dut.rx_bitslide) == 9 - shift
+            assert any(seen[i:i+40] == [(v, 0) for v in range(40)] for i in range(len(seen)))
+
+        run_simulation(dut, {"wr_phy_tx": sender(), "wr_phy_rx": receiver()},
+            clocks            = {"sys": 16, "wr_phy_tx": 8, "wr_phy_rx": 8},
+            special_overrides = {Instance: ShiftedLoopback(0, shift)},
+        )
+
+
+def test_word_align_patch_requires_the_expected_configuration():
+    platform = SimpleNamespace(toolchain=SimpleNamespace(additional_tcl_commands=["puts {}"]))
+    try:
+        gw5_disable_word_align(platform, 0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("missing configuration accepted")

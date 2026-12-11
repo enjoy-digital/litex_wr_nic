@@ -214,16 +214,43 @@ asymmetry calibration below to be absolute.
 
 ## Receive latency
 
-The Gowin word aligner does not report its bit slip, so WR's `rx_bitslide`
-cannot be derived from the hardware: the receive latency is a fixed offset of
-this link, not a per-link-up correction. It is repeatable in practice. With
-the peer as master, resetting the Tang's SerDes and PCS with
-`phy_control.reset` (which forces CDR lock and comma alignment again) and
-repeating the WR handshake gave a round-trip delay of 943530, 943527 and
-943524 ps over three acquisitions: a 6 ps spread, with no step of a symbol
-(8 ns) or a bit (800 ps).
+The GTR's fabric RX clock is the CDR recovered clock divided down to the word
+rate. The hardware word aligner moves the 10-bit symbol boundary against that
+clock by 0 to 9 bits at each acquisition, and does not report the slip. WR
+therefore sees a receive latency that changes by whole bits from one link-up
+to the next.
+
+Measured with the default build against the Acorn: after each
+`phy_control.reset`, the round-trip delay (`crtt`) took values 0, 2, 3, 4, 5,
+6 or 8 bit periods (800 ps each) apart, between 936.5 and 944.6 ns, in both
+roles. The FIFO occupancies and alignment events did not change. The slave
+puts half of this error into its time, so the time error can reach about 4 ns
+depending on the acquisition.
+
+`--fabric-align` fixes this:
+
+- It disables the hardware word aligner. Regenerating LiteEth's SerDes TOML
+  with `word_align_enable = false` changes only `q1.ln{0,1}.cfg_fpcs`, from
+  0x1FB to 0x1FF.
+- It aligns the raw stream on K28.5 in fabric with `CommaAligner`.
+- It reports the slip (`9 - position`) to WR as `rx_bitslide`.
+
+`phy_align.position` shows the comma position, and
+`phy_control.bitslide_source` selects what WR receives:
+
+| `bitslide_source` | Value reported to WR |
+| --- | --- |
+| 0 | The manual `bitslide` field |
+| 1 | The slip; the default with `--fabric-align` |
+| 2 | The position |
+
+On the same bench, 8 acquisitions with the Tang as slave landed at positions
+1 to 9, and the firmware reported `bslide` from 0 to 6400 ps. `crtt` stayed
+between 954 790 and 954 912 ps. With the Tang as master, 6 acquisitions gave
+954 856 to 954 898 ps.
 
 ```sh
+python3 tools/tang_relink.py --build <output-dir> --cycles 6
 python3 tools/tang_relink.py --build build/tang_mega_138k_pro_wr --cycles 6
 ```
 
@@ -235,11 +262,12 @@ warns when a cycle's FIFO occupancies differ from the first cycle's or when a
 cycle saw more than one comma alignment.
 
 `phy_fifo_levels` reports the SerDes interface FIFO occupancies (2 and 14
-words on this bench, unchanged across acquisitions) and `phy_link_events`
-counts comma alignment acquisitions and losses, so a re-alignment that does
-move the latency is visible. Once measured against a reference, a constant
-offset can be applied through `phy_control.bitslide` in 800 ps bit periods,
-or through the module's receive delay.
+words on this bench, unchanged across acquisitions). `phy_link_events` counts
+comma alignment acquisitions and losses. Neither shows a bit slip: compare
+`crtt` from the WR console `stat` across cycles. Without `--fabric-align`, a
+constant offset can still be applied through `phy_control.bitslide`, in 800 ps
+bit periods, or through the module's receive delay. It holds only until the
+next acquisition.
 
 ## USB and optical test
 
