@@ -134,7 +134,12 @@ the SerDes TX/RX clocks against the 50 MHz oscillator
 (`tx_clk_freq_value`, `rx_clk_freq_value`, in Hz). A wrong reference shows
 directly there. Against an
 Acorn peer, this dock ran 79.7 ppm above the peer at the nominal ×36,
-which sets the WR centre: `2**20 - 79.7e-6 / (217e-6 / 2**20)` ≈ 663600. The FPGA reaches
+which sets the WR centre: `2**20 - 79.7e-6 / (217e-6 / 2**20)` ≈ 663600.
+Without it, the default centre leaves the Tang about 80 ppm off before lock:
+the Acorn's link then drops every few seconds and its console prints `Wrong
+SFP checksum` at each link-up, which looks like a lane or module fault. Build
+with `--main-center 663602` on this bench, or write `main_tuning_center`
+after loading. The FPGA reaches
 the chip through the dock's 8-way I2C multiplexer (channel 3); the same host
 path with `main_i2c_sel` selects the SFP0/SFP1 EEPROMs on channels 0/1.
 
@@ -248,6 +253,11 @@ On the same bench, 8 acquisitions with the Tang as slave landed at positions
 1 to 9, and the firmware reported `bslide` from 0 to 6400 ps. `crtt` stayed
 between 954 790 and 954 912 ps. With the Tang as master, 6 acquisitions gave
 954 856 to 954 898 ps.
+
+On SFP1 (Acorn `--sfp 1` as master, Tang `--sfp 1` as slave, a separate DAC
+cable), 9 acquisitions landed at positions 0 to 9, with `bslide` from 0 to
+7200 ps. `crtt` medians stayed between 951 089 and 951 135 ps, and a 120 s
+soak in `TRACK_PHASE` gave a clock offset of -0.08 ± 32 ps.
 
 ```sh
 python3 tools/tang_relink.py --build <output-dir> --cycles 6

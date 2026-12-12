@@ -143,8 +143,9 @@ clock frequencies over UARTBone; see the
 Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
 `eth_link_status` (bits 0/1 for SFP0/SFP1) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
-has a single SFP I2C bus, which the WR core keeps using; module identification
-on SFP1 has not been verified.
+has a single SFP I2C bus, which the WR core keeps using. Against the Tang
+on SFP1 with both cages populated, the WR core read the module and the link
+locked as on SFP0.
 
 For the bring-up SoC, `--with-ethernet` selects the CPU Ethernet path instead
 of Etherbone. Install the LiteX CPU software dependencies and a compatible
