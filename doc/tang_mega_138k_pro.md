@@ -121,7 +121,10 @@ dividers on P0, so a power cycle may restore the unprogrammed PLLB.
 
 The gateware can tune either PLL. With MS0 clocked by PLLB, build with
 `--main-pll B`: the tuner then writes PLLB's registers from start-up, which
-also reprograms it after such a power cycle. Check with the same PLL:
+also reprograms it after such a power cycle. On this bench a dock power
+cycle did bring CLK0 back on PLLA; `tools/tang_ms5351.py --pll B --restore`
+then restored the routing and the SFP1 link relocked with `crtt` within
+0.1 ns of its value before the power cycle. Check with the same PLL:
 
 ```sh
 python3 tang_mega_138k_pro_wr.py --build --main-pll B --main-center CENTER
@@ -134,7 +137,12 @@ the SerDes TX/RX clocks against the 50 MHz oscillator
 (`tx_clk_freq_value`, `rx_clk_freq_value`, in Hz). A wrong reference shows
 directly there. Against an
 Acorn peer, this dock ran 79.7 ppm above the peer at the nominal ×36,
-which sets the WR centre: `2**20 - 79.7e-6 / (217e-6 / 2**20)` ≈ 663600. The FPGA reaches
+which sets the WR centre: `2**20 - 79.7e-6 / (217e-6 / 2**20)` ≈ 663600.
+Without it, the default centre leaves the Tang about 80 ppm off before lock:
+the Acorn's link then drops every few seconds and its console prints `Wrong
+SFP checksum` at each link-up, which looks like a lane or module fault. Build
+with `--main-center 663602` on this bench, or write `main_tuning_center`
+after loading. The FPGA reaches
 the chip through the dock's 8-way I2C multiplexer (channel 3); the same host
 path with `main_i2c_sel` selects the SFP0/SFP1 EEPROMs on channels 0/1.
 
@@ -170,11 +178,15 @@ the WR receive-delay calibration below, or add flash storage.
 The WR PPS is output on the dock's PMOD0 header with a 20% duty cycle, and an
 external PPS is timestamped against the WR time on the same header:
 
-| Signal | PMOD0 pin | FPGA pin | Direction |
-| --- | --- | --- | --- |
-| `pps_out` | 3 | R16 | 3.3 V output, 20% duty cycle |
-| `pps_in` | 1 | N18 | 3.3 V input, pulled down |
-| `GND` | 5, 11 | — | — |
+| Signal | PMOD0 pin | J22 pin | FPGA pin | Direction |
+| --- | --- | --- | --- | --- |
+| `pps_out` | 3 (IO2) | 7 | R16 | 3.3 V output, 20% duty cycle |
+| `pps_in` | 1 (IO0) | 11 | N18 | 3.3 V input, pulled down |
+| `GND` | 5, 11 | 3, 4 | — | — |
+| `+3V3` | 6, 12 | 1, 2 | — | do not connect |
+
+The PMOD column uses the standard PMOD numbering (IO0 to IO3 on pins 1 to 4);
+the dock schematic numbers its 2x6 socket J22 differently, so both are given.
 
 The input is sampled eight times per reference cycle (IDES8 on a 500 MHz
 clock from the WR reference), so an edge is placed to one nanosecond within
@@ -212,6 +224,27 @@ timestamps: their spread is the alignment jitter, and their offset from the
 second boundary is the alignment, which still needs the receive-delay and
 asymmetry calibration below to be absolute.
 
+Against the Acorn (`acorn_wr_nic.py`, PPS on FPGA pin H5 of its P2 header)
+over SFP1, the Acorn's PPS edge was timestamped at 208 ns into the Tang's WR
+second with the Acorn as master and at 210 ns with the Tang as master, with a
+standard deviation of 0.3 ns or less over 20 edges each; the Tang's own output
+reads 8 ns on the same bench. The offset is therefore about 200 ns and stable
+to below a nanosecond. Swapping the roles does not separate its causes: an
+uncalibrated link asymmetry leaves the Tang ahead of its peer by half the
+asymmetry in both roles, as do fixed delays in either PPS path.
+
+Timestamping in both directions does separate them. With the Acorn built with
+`--with-pps-in` and the Tang's `pps_out` (J22 pin 7) wired to the Acorn's P2
+pin 3, the Acorn saw the Tang's PPS 176 ns before its own second (after
+subtracting the 2-cycle synchronizer latency read from its own PPS), in
+16 ns steps, while the Tang saw the Acorn's 200 ns after its second. Half the
+difference, about 188 ns (up to 196 ns with the Acorn's 16 ns resolution), is
+the time offset between the boards: the Tang's WR time runs ahead of the
+Acorn's. Half the sum, about 12 ns, is the PPS output, wire and input delay of
+one direction. The offset is the uncalibrated link asymmetry, about 380 ns of
+the 951 ns round trip (Tang to Acorn the longer direction), and is corrected by
+the per-board `delta_tx`/`delta_rx` calibration, not by the PPS paths.
+
 ## Receive latency
 
 The GTR's fabric RX clock is the CDR recovered clock divided down to the word
@@ -248,6 +281,11 @@ On the same bench, 8 acquisitions with the Tang as slave landed at positions
 1 to 9, and the firmware reported `bslide` from 0 to 6400 ps. `crtt` stayed
 between 954 790 and 954 912 ps. With the Tang as master, 6 acquisitions gave
 954 856 to 954 898 ps.
+
+On SFP1 (Acorn `--sfp 1` as master, Tang `--sfp 1` as slave, a separate DAC
+cable), 9 acquisitions landed at positions 0 to 9, with `bslide` from 0 to
+7200 ps. `crtt` medians stayed between 951 089 and 951 135 ps, and a 120 s
+soak in `TRACK_PHASE` gave a clock offset of -0.08 ± 32 ps.
 
 ```sh
 python3 tools/tang_relink.py --build <output-dir> --cycles 6
@@ -537,10 +575,10 @@ The subsampler supports factors 1–16.
 
 ## Remaining work
 
-- Measure the PPS alignment against the peer with the cabling above, and the
-  absolute accuracy against an independent reference: the receive delay,
-  the board and module delays and the link asymmetry are not calibrated, so
-  the servo statistics do not establish absolute timing.
+- Calibrate the Tang's `delta_tx`/`delta_rx`: against the Acorn its WR time
+  runs about 190 ns ahead (see [PPS](#pps)), from the uncalibrated link
+  asymmetry. Then measure the absolute accuracy against an independent
+  reference: the servo statistics do not establish absolute timing.
 - Add calibration storage so `sfp match` can apply a module's delays, and
   read the diagnostics page (A2h) if module monitoring is wanted.
 - PHY loopback and exhaustive 8b/10b error/disparity checking are not

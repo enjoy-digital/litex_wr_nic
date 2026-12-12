@@ -48,6 +48,7 @@ from litex_wr_nic.gateware.ad9516.core       import AD9516PLL, AD9516_MAIN_CONFI
 from litex_wr_nic.gateware.measurement       import MultiClkMeasurement
 from litex_wr_nic.gateware.delay.core        import MacroDelay, CoarseDelay, FineDelay
 from litex_wr_nic.gateware.pps               import PPSGenerator
+from litex_wr_nic.gateware.pps_timestamper   import PPSTimestamper
 from litex_wr_nic.gateware.clk10m            import Clk10MGenerator
 from litex_wr_nic.gateware.nic.phy           import LiteEthPHYWRGMII
 from litex_wr_nic.gateware.wr_clock          import WRMMCMBackend, WRTXPIBackend
@@ -131,6 +132,7 @@ class BaseSoC(LiteXWRNICSoC):
         wr_cpu_variant            = None,
         wr_cpu_memory             = "private",
         with_wr_pll_debug         = False,
+        with_pps_in               = False,
 
         # Main clock actuator.
         wr_refclk_tuning = "mmcm",
@@ -144,6 +146,8 @@ class BaseSoC(LiteXWRNICSoC):
         platform.add_extension([
             ("pps_out",    0, Pins("H5"), IOStandard("LVCMOS33")),
             ("wr_clk_out", 0, Pins("J5"), IOStandard("LVCMOS33")),
+            # PPS input: Acorn P2 pin 3 (AIO2_N), baseboard J4 pin 4.
+            ("pps_in",     0, Pins("J2"), IOStandard("LVCMOS33"), Misc("PULLDOWN True")),
             # SPIFlash.
             ("flash", 1,
                 Subsignal("cs_n", Pins("T19")),
@@ -353,6 +357,31 @@ class BaseSoC(LiteXWRNICSoC):
                 platform.request("wr_clk_out").eq(ClockSignal("wr")),
             ]
 
+            # PPS Timestamping.
+            # -----------------
+            # Timestamp an external PPS against the WR time, one sample per WR cycle (16 ns), and
+            # the generated PPS through the same synchronizer: its cycle count is the latency to
+            # subtract from the input's.
+            if with_pps_in:
+                pps_in_sampled  = Signal()
+                pps_out_sampled = Signal()
+                self.specials += [
+                    MultiReg(platform.request("pps_in"), pps_in_sampled,  odomain="wr"),
+                    MultiReg(self.pps_out,               pps_out_sampled, odomain="wr"),
+                ]
+                self.pps_timestamper = PPSTimestamper(pps_in_sampled,
+                    tm_seconds = self.tm_seconds,
+                    tm_cycles  = self.tm_cycles,
+                    tm_valid   = self.tm_time_valid,
+                    cd         = "wr",
+                )
+                self.pps_out_timestamper = PPSTimestamper(pps_out_sampled,
+                    tm_seconds = self.tm_seconds,
+                    tm_cycles  = self.tm_cycles,
+                    tm_valid   = self.tm_time_valid,
+                    cd         = "wr",
+                )
+
             # White Rabbit Ethernet PHY (over White Rabbit Fabric) ---------------------------------
 
             self.ethphy0 = LiteEthPHYWRGMII(
@@ -442,6 +471,8 @@ def main():
         help="Baseboard SFP cage carrying the WR link (default: 0).")
     parser.add_argument("--wr-refclk-tuning", default="mmcm", choices=["mmcm", "txpi"],
         help="WR main-clock actuator (default: mmcm; txpi uses the GTP phase interpolator).")
+    parser.add_argument("--with-pps-in", action="store_true",
+        help="Timestamp a PPS input on P2 pin 3 (FPGA J2, baseboard J4 pin 4) against the WR time.")
 
     parser.add_argument("--skip-firmware-build", action="store_true",
         help="Reuse firmware built separately (for example the read-only bench profile).")
@@ -475,6 +506,7 @@ def main():
         wr_cpu_variant = args.wr_cpu_variant,
         wr_cpu_memory  = args.wr_cpu_memory,
         with_wr_pll_debug = args.with_wr_pll_debug,
+        with_pps_in       = args.with_pps_in,
     )
     if args.with_wishbone_fabric_interface_probe:
         soc.add_wishbone_fabric_interface_probe()
