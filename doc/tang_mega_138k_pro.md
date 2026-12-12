@@ -178,11 +178,15 @@ the WR receive-delay calibration below, or add flash storage.
 The WR PPS is output on the dock's PMOD0 header with a 20% duty cycle, and an
 external PPS is timestamped against the WR time on the same header:
 
-| Signal | PMOD0 pin | FPGA pin | Direction |
-| --- | --- | --- | --- |
-| `pps_out` | 3 | R16 | 3.3 V output, 20% duty cycle |
-| `pps_in` | 1 | N18 | 3.3 V input, pulled down |
-| `GND` | 5, 11 | — | — |
+| Signal | PMOD0 pin | J22 pin | FPGA pin | Direction |
+| --- | --- | --- | --- | --- |
+| `pps_out` | 3 (IO2) | 7 | R16 | 3.3 V output, 20% duty cycle |
+| `pps_in` | 1 (IO0) | 11 | N18 | 3.3 V input, pulled down |
+| `GND` | 5, 11 | 3, 4 | — | — |
+| `+3V3` | 6, 12 | 1, 2 | — | do not connect |
+
+The PMOD column uses the standard PMOD numbering (IO0 to IO3 on pins 1 to 4);
+the dock schematic numbers its 2x6 socket J22 differently, so both are given.
 
 The input is sampled eight times per reference cycle (IDES8 on a 500 MHz
 clock from the WR reference), so an edge is placed to one nanosecond within
@@ -227,9 +231,19 @@ standard deviation of 0.3 ns or less over 20 edges each; the Tang's own output
 reads 8 ns on the same bench. The offset is therefore about 200 ns and stable
 to below a nanosecond. Swapping the roles does not separate its causes: an
 uncalibrated link asymmetry leaves the Tang ahead of its peer by half the
-asymmetry in both roles, as do fixed delays in either PPS path. Splitting it
-needs the per-board `delta_tx`/`delta_rx` calibration or an independent
-reference.
+asymmetry in both roles, as do fixed delays in either PPS path.
+
+Timestamping in both directions does separate them. With the Acorn built with
+`--with-pps-in` and the Tang's `pps_out` (J22 pin 7) wired to the Acorn's P2
+pin 3, the Acorn saw the Tang's PPS 176 ns before its own second (after
+subtracting the 2-cycle synchronizer latency read from its own PPS), in
+16 ns steps, while the Tang saw the Acorn's 200 ns after its second. Half the
+difference, about 188 ns (up to 196 ns with the Acorn's 16 ns resolution), is
+the time offset between the boards: the Tang's WR time runs ahead of the
+Acorn's. Half the sum, about 12 ns, is the PPS output, wire and input delay of
+one direction. The offset is the uncalibrated link asymmetry, about 380 ns of
+the 951 ns round trip (Tang to Acorn the longer direction), and is corrected by
+the per-board `delta_tx`/`delta_rx` calibration, not by the PPS paths.
 
 ## Receive latency
 
@@ -561,10 +575,10 @@ The subsampler supports factors 1–16.
 
 ## Remaining work
 
-- Split the measured ~200 ns PPS offset against the Acorn (see [PPS](#pps))
-  and measure the absolute accuracy against an independent reference: the
-  receive delay, the board and module delays and the link asymmetry are not
-  calibrated, so the servo statistics do not establish absolute timing.
+- Calibrate the Tang's `delta_tx`/`delta_rx`: against the Acorn its WR time
+  runs about 190 ns ahead (see [PPS](#pps)), from the uncalibrated link
+  asymmetry. Then measure the absolute accuracy against an independent
+  reference: the servo statistics do not establish absolute timing.
 - Add calibration storage so `sfp match` can apply a module's delays, and
   read the diagnostics page (A2h) if module monitoring is wanted.
 - PHY loopback and exhaustive 8b/10b error/disparity checking are not

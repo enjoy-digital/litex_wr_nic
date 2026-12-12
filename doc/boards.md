@@ -145,7 +145,12 @@ Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link
-locked as on SFP0.
+locked as on SFP0. `--with-pps-in` timestamps a PPS input on the Acorn's P2
+pin 3 (AIO2_N, FPGA J2; baseboard J4 pin 4) against the WR time, one sample
+per 16 ns WR cycle (`pps_timestamper_*`), and the generated PPS (P2 pin 5,
+H5) through the same synchronizer (`pps_out_timestamper_*`) as the latency
+reference. P2 pin 1 is GND and pin 6 is 3.3 V; J4 numbers the same pins in
+reverse order.
 
 For the bring-up SoC, `--with-ethernet` selects the CPU Ethernet path instead
 of Etherbone. Install the LiteX CPU software dependencies and a compatible
