@@ -121,7 +121,10 @@ dividers on P0, so a power cycle may restore the unprogrammed PLLB.
 
 The gateware can tune either PLL. With MS0 clocked by PLLB, build with
 `--main-pll B`: the tuner then writes PLLB's registers from start-up, which
-also reprograms it after such a power cycle. Check with the same PLL:
+also reprograms it after such a power cycle. On this bench a dock power
+cycle did bring CLK0 back on PLLA; `tools/tang_ms5351.py --pll B --restore`
+then restored the routing and the SFP1 link relocked with `crtt` within
+0.1 ns of its value before the power cycle. Check with the same PLL:
 
 ```sh
 python3 tang_mega_138k_pro_wr.py --build --main-pll B --main-center CENTER
@@ -216,6 +219,17 @@ with a common ground, subtract the cable delay, and compare consecutive
 timestamps: their spread is the alignment jitter, and their offset from the
 second boundary is the alignment, which still needs the receive-delay and
 asymmetry calibration below to be absolute.
+
+Against the Acorn (`acorn_wr_nic.py`, PPS on FPGA pin H5 of its P2 header)
+over SFP1, the Acorn's PPS edge was timestamped at 208 ns into the Tang's WR
+second with the Acorn as master and at 210 ns with the Tang as master, with a
+standard deviation of 0.3 ns or less over 20 edges each; the Tang's own output
+reads 8 ns on the same bench. The offset is therefore about 200 ns and stable
+to below a nanosecond. Swapping the roles does not separate its causes: an
+uncalibrated link asymmetry leaves the Tang ahead of its peer by half the
+asymmetry in both roles, as do fixed delays in either PPS path. Splitting it
+needs the per-board `delta_tx`/`delta_rx` calibration or an independent
+reference.
 
 ## Receive latency
 
@@ -547,10 +561,10 @@ The subsampler supports factors 1–16.
 
 ## Remaining work
 
-- Measure the PPS alignment against the peer with the cabling above, and the
-  absolute accuracy against an independent reference: the receive delay,
-  the board and module delays and the link asymmetry are not calibrated, so
-  the servo statistics do not establish absolute timing.
+- Split the measured ~200 ns PPS offset against the Acorn (see [PPS](#pps))
+  and measure the absolute accuracy against an independent reference: the
+  receive delay, the board and module delays and the link asymmetry are not
+  calibrated, so the servo statistics do not establish absolute timing.
 - Add calibration storage so `sfp match` can apply a module's delays, and
   read the diagnostics page (A2h) if module monitoring is wanted.
 - PHY loopback and exhaustive 8b/10b error/disparity checking are not
