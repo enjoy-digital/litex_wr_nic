@@ -367,7 +367,9 @@ class WRCPULocalMemory(LiteXModule):
     def __init__(self, size, contents=None, host_wait=16, banks=4):
         self.cpu   = wishbone.Interface(data_width=32, address_width=32, addressing="byte")
         self.stall = Signal()
-        self.host  = wishbone.Interface(data_width=32, address_width=log2_int(size//4), addressing="word")
+        # adr_width is the word address width. LiteX's address_width counts byte address bits,
+        # even with word addressing, and would drop the top two bits of the host's word address.
+        self.host  = wishbone.Interface(data_width=32, adr_width=log2_int(size//4), addressing="word")
         self.size  = size
 
         # # #

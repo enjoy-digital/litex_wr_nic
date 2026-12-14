@@ -132,6 +132,22 @@ def test_host_uses_idle_cycles_and_stalls_a_busy_cpu():
 
     run_simulation(mem, stimulus())
 
+def test_host_reaches_every_bank():
+    # 128 KiB in four banks: the host port must decode the full word address
+    # (it once had two bits too few and aliased the first 32 KiB).
+    words = 131072//4
+    mem   = WRCPULocalMemory(size=131072, contents=list(range(words)))
+    assert len(mem.host.adr) == 15
+
+    def stimulus():
+        for word in (0, 0x2000, 0x4001, 0x6000, words - 1):
+            assert (yield from _host_read(mem, word)) == word
+        yield from _host_write(mem, 0x6001, 0xcafe)
+        assert (yield from _host_read(mem, 0x6001)) == 0xcafe
+        assert (yield from _host_read(mem, 0x0001)) == 1
+
+    run_simulation(mem, stimulus())
+
 # Clock Crossing Stall Tests -----------------------------------------------------------------------
 
 def test_crossing_captures_request_on_acceptance_and_stalls_until_response():
