@@ -64,6 +64,17 @@ normal core builder.
 The output directory contains `gateware/sipeed_tang_mega_138k_pro.fs` and
 `csr.csv`. Keep them together. Use `--sfp 1` for SFP-1, with a separate
 `--output-dir`. Only one SFP lane is instantiated per build.
+The firmware build also leaves its `wrc.elf` there, whose symbols host
+tools use to reach firmware data.
+
+The dock has no calibration storage, so the WR link delays start at 0 unless
+`--wr-delays TX_PS RX_PS` builds them into the firmware as the defaults of
+`sfp_info` (a module matched in an SFP database would still replace them).
+The value depends on the two board designs and their links: against the
+LiteX Acorn Baseboard Mini (CLE-215+), `--wr-delays 384000 0` aligned the two
+PPS to within the Acorn's 16 ns sampling for two Acorns, on SFP0 and SFP1,
+with two DAC cables (see [PPS](#pps)). It requires the firmware build, so it cannot be
+combined with `--skip-firmware-build`.
 `--skip-firmware-build` reuses the Tang firmware already built in this
 checkout, `--with-analyzer` adds a LiteScope capture of the raw and decoded
 RX symbols on the recovered clock (see below). Retain generated reports and

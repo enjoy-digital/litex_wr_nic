@@ -94,3 +94,34 @@ def test_tang_profile_does_not_leak_into_16bit_firmware(tmp_path, monkeypatch):
     build.copy_firmware("urv", "tang_mega_138k_pro")
     assert Path("spec_a7_wrc.bin").read_bytes() == b'16-bit profile'
     assert Path("tang_mega_138k_pro_wrc.bin").read_bytes() == bytes(range(64))
+
+
+def test_wr_delays_are_built_into_sfp_info_defaults(tmp_path, monkeypatch):
+    path = Path(__file__).resolve().parents[1] / "litex_wr_nic/firmware/build.py"
+    spec = importlib.util.spec_from_file_location("wr_firmware_build", path)
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    checkout = tmp_path / "wrpc-sw"
+    (checkout / "dev").mkdir(parents=True)
+    monkeypatch.setattr(build, "CLONE_DIR", str(checkout))
+    source = ("struct sfp_info sfp_info = {\n\t.version = WRC_G_SFP_VERSION,\n\t.sfp_params = {\n"
+        "\t\t.alpha = 0, /* default value for alpha */\n\t},\n};\n")
+    sfp = checkout / "dev/sfp.c"
+    sfp.write_text(source)
+
+    # No delays: the pinned source is untouched.
+    build.configure_wr_delays(None)
+    assert sfp.read_text() == source
+
+    # Delays start in sfp_info, where a matched module still replaces them.
+    build.configure_wr_delays((384000, -1200))
+    text = sfp.read_text()
+    assert "\t\t.dTx = 384000, /* LiteX-WR-NIC build default (ps) */\n\t\t.dRx = -1200,\n" in text
+    assert text.index(".alpha = 0") < text.index(".dTx") < text.index("\t},\n};")
+
+    # A reused checkout (SKIP_WRPC_SW_CHECKOUT): new values replace the old ones, none removes them.
+    build.configure_wr_delays((1000, 2000))
+    text = sfp.read_text()
+    assert text.count(".dTx") == 1 and "\t\t.dTx = 1000," in text and "\t\t.dRx = 2000,\n" in text
+    build.configure_wr_delays(None)
+    assert sfp.read_text() == source

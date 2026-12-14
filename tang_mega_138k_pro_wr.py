@@ -7,6 +7,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import sys
+import shutil
 import argparse
 import subprocess
 
@@ -474,7 +475,11 @@ def main():
         help="Align RX symbols in fabric and report the bit slip to WR (GTR word aligner off).")
     parser.add_argument("--with-analyzer", action="store_true",
         help="Capture raw and decoded RX symbols with LiteScope.")
+    parser.add_argument("--wr-delays", type=int, nargs=2, metavar=("TX_PS", "RX_PS"), default=None,
+        help="WR link delays dTx/dRx (ps) built into the firmware: the target has no calibration storage.")
     args = parser.parse_args()
+    if args.wr_delays and args.skip_firmware_build:
+        parser.error("--wr-delays is built into the firmware; drop --skip-firmware-build.")
     if args.output_dir is None:
         suffix = "" if args.wr_cpu_type == "urv" else f"_{args.wr_cpu_type}"
         args.output_dir = f"build/tang_mega_138k_pro_wr{suffix}"
@@ -489,7 +494,12 @@ def main():
         ]
         if args.wr_cpu_type == "ae350":
             command += ["--peripheral-origin", hex(AE350_PERIPHERAL_ORIGIN)]
+        if args.wr_delays:
+            command += ["--wr-delays", *map(str, args.wr_delays)]
         subprocess.run(command, check=True)
+        # Keep the firmware's symbols with the image: host tools locate its data (sfp_info) by them.
+        Path(args.output_dir).mkdir(parents=True, exist_ok=True)
+        shutil.copy(FIRMWARE_DIR / "wrpc-sw" / "wrc.elf", Path(args.output_dir) / "wrc.elf")
 
     # Gateware.
     soc = BaseSoC(

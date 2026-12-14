@@ -8,6 +8,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
+import re
 import sys
 import shutil
 import tarfile
@@ -347,11 +348,38 @@ def configure_pll_trace(decimation=0):
         '\t\treturn spll_debug_step(vals[1]);\n\tcase CMD_GAIN:')
 
 
+def configure_wr_delays(wr_delays=None):
+    """Default WR link delays (dTx, dRx) in ps, for a target without calibration storage.
+
+    WRPC applies sfp_info's delays at each "ptp start". They start from these defaults, and a
+    module found in the SFP database still replaces them with its own.
+    """
+    from litex_wr_nic.gateware.wr_common import _replace_once
+    path = os.path.join(CLONE_DIR, "dev/sfp.c")
+    # A checkout kept with SKIP_WRPC_SW_CHECKOUT may hold a previous build's defaults: drop them
+    # first, so they are neither kept nor overridden by a second initializer.
+    with open(path, "r", encoding="utf-8") as f:
+        contents = f.read()
+    cleaned = re.sub(r"\t\t\.dTx = -?\d+, /\* LiteX-WR-NIC build default \(ps\) \*/\n"
+        r"\t\t\.dRx = -?\d+,\n", "", contents)
+    if cleaned != contents:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(cleaned)
+    if wr_delays is None:
+        return
+    dtx, drx = wr_delays
+    _replace_once(path,
+        "\t\t.alpha = 0, /* default value for alpha */\n",
+        "\t\t.alpha = 0, /* default value for alpha */\n"
+        f"\t\t.dTx = {int(dtx)}, /* LiteX-WR-NIC build default (ps) */\n"
+        f"\t\t.dRx = {int(drx)},\n")
+
 def build_firmware(cpu_type, read_only_storage=False, pll_trace_decimation=0,
-    peripheral_origin=None):
+    peripheral_origin=None, wr_delays=None):
     """Build the firmware."""
     configure_cpu_profile(cpu_type, peripheral_origin)
     configure_source_fixes(read_only_storage)
+    configure_wr_delays(wr_delays)
     configure_pll_trace(pll_trace_decimation)
     run_command("make clean", cwd=CLONE_DIR)
     run_command("make spec_a7_defconfig", cwd=CLONE_DIR)
@@ -412,6 +440,8 @@ def main():
         help="Retain calibration in RAM and disable firmware SPI flash writes/erases.")
     parser.add_argument("--peripheral-origin", type=lambda v: int(v, 0), default=None,
         help="Base address of WRPC's peripheral window for a SoC-provided CPU.")
+    parser.add_argument("--wr-delays", type=int, nargs=2, metavar=("TX_PS", "RX_PS"), default=None,
+        help="Default WR link delays dTx/dRx in ps, used unless the SFP database matches the module.")
     parser.add_argument("--pll-trace-decimation", type=int, default=0,
         help="Emit every Nth main/helper PLL sample (power of two, 1..1024; 0 keeps upstream tracing).")
     args = parser.parse_args()
@@ -423,7 +453,7 @@ def main():
         checkout_commit(args.target)
     copy_config_file(args.target)
     build_firmware(args.wr_cpu_type, args.read_only_storage, args.pll_trace_decimation,
-        args.peripheral_origin)
+        args.peripheral_origin, args.wr_delays)
     copy_firmware(args.wr_cpu_type, args.target)
     build_sdbfs()
     print("Build process completed successfully.")
