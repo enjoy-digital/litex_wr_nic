@@ -8,6 +8,7 @@
 
 import sys
 import json
+import struct
 import time
 import select
 import termios
@@ -29,6 +30,78 @@ CPU_DATA      = 0x08
 CPU_HALTED    = 0x80
 CPU_HALT      = 0x84
 CPU_TYPES     = {0: "urv", 1: "vexriscv", 2: "external"}
+
+# WRPC sfp_info: version, then the packed s_sfpinfo (pn[16], alpha, dTx, dRx, chksum), then
+# sfp_in_db at the next word. dTx/dRx (ps) are applied at each "ptp start".
+SFP_INFO_VERSION   = 1
+SFP_INFO_SIZE      = 48
+SFP_INFO_PN        = 4
+SFP_INFO_PN_LEN    = 16
+SFP_INFO_ALPHA     = 20
+SFP_INFO_DTX       = 28
+SFP_INFO_DRX       = 32
+SFP_INFO_IN_DB     = 40
+SFP_NOT_MATCHED    = 1
+SFP_MATCHED        = 2
+
+# ELF Symbols --------------------------------------------------------------------------------------
+
+def elf_symbol(data, name):
+    """Value of the defined symbol ``name`` in a little-endian ELF32 image (the WRPC ``wrc.elf``).
+
+    Undefined references are skipped, and a global definition is preferred over a local one.
+    """
+    if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
+        raise ValueError("Not a little-endian ELF32 file.")
+    shoff,            = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum  = struct.unpack_from("<HH", data, 0x2e)
+    sections = [struct.unpack_from("<10I", data, shoff + i*shentsize) for i in range(shnum)]
+    found    = []
+    for section in sections:
+        if section[1] != 2: # SHT_SYMTAB.
+            continue
+        offset, size, link, entsize = section[4], section[5], section[6], section[9] or 16
+        strtab = sections[link][4]
+        for entry in range(offset, offset + size, entsize):
+            st_name, st_value, _, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", data, entry)
+            if st_shndx == 0: # SHN_UNDEF.
+                continue
+            end = data.index(b"\0", strtab + st_name)
+            if data[strtab + st_name:end] == name.encode():
+                found.append((st_info >> 4 != 1, st_value)) # STB_GLOBAL first.
+    if not found:
+        raise KeyError(f"Symbol {name} not found.")
+    return sorted(found)[0][1]
+
+def decode_sfp_info(raw):
+    alpha,    = struct.unpack_from("<q", raw, SFP_INFO_ALPHA)
+    dtx, drx  = struct.unpack_from("<ii", raw, SFP_INFO_DTX)
+    return dict(
+        version = struct.unpack_from("<I", raw, 0)[0],
+        pn      = raw[SFP_INFO_PN:SFP_INFO_PN + SFP_INFO_PN_LEN].decode("ascii", errors="replace").rstrip("\0 "),
+        alpha   = alpha,
+        dtx_ps  = dtx,
+        drx_ps  = drx,
+        matched = struct.unpack_from("<i", raw, SFP_INFO_IN_DB)[0] == SFP_MATCHED,
+    )
+
+def check_sfp_info(raw):
+    """Refuse a structure that is not the running firmware's sfp_info (wrong ELF or address)."""
+    version, = struct.unpack_from("<I", raw, 0)
+    if version != SFP_INFO_VERSION:
+        return f"version {version}, expected {SFP_INFO_VERSION}"
+    pn       = raw[SFP_INFO_PN:SFP_INFO_PN + SFP_INFO_PN_LEN].rstrip(b"\0")
+    alpha,   = struct.unpack_from("<q", raw, SFP_INFO_ALPHA)
+    in_db,   = struct.unpack_from("<i", raw, SFP_INFO_IN_DB)
+    if not pn:
+        # No module read yet (no module, or its EEPROM did not answer): WRPC copies the part
+        # number before matching, so nothing was matched and alpha keeps its default.
+        if in_db not in (0, SFP_NOT_MATCHED) or alpha != 0:
+            return "no part number, but a module match or an alpha is set"
+        return None
+    if not pn.strip() or any(not 0x20 <= c < 0x7f for c in pn):
+        return f"part number {bytes(pn)!r} is not printable"
+    return None
 
 # Management ---------------------------------------------------------------------------------------
 
@@ -135,6 +208,38 @@ class WRClient:
         else:
             self.write_cpu(CPU_ADDRESS, offset // 4)
             self.write_cpu(CPU_DATA, value)
+
+    def read_bytes(self, offset, length):
+        order = "little" if self.memory else "big"
+        return b"".join(self.read_word(offset + i).to_bytes(4, order) for i in range(0, length, 4))
+
+    def write_bytes(self, offset, data):
+        order = "little" if self.memory else "big"
+        for i in range(0, len(data), 4):
+            self.write_word(offset + i, int.from_bytes(data[i:i+4], order))
+
+    def read_sfp_info(self, offset):
+        if offset % 4 or offset + SFP_INFO_SIZE > self.size:
+            raise ValueError(f"sfp_info at 0x{offset:x} is not a word inside the WR CPU memory.")
+        raw     = self.read_bytes(offset, SFP_INFO_SIZE)
+        problem = check_sfp_info(raw)
+        if problem:
+            raise RuntimeError(f"sfp_info at 0x{offset:x}: {problem}; use the wrc.elf of the "
+                "running firmware, on a host path that reaches that address.")
+        return decode_sfp_info(raw)
+
+    def write_delays(self, offset, dtx_ps, drx_ps):
+        if self.cpu_type == "external":
+            # A SoC-provided CPU (the Tang's AE350) may hold sfp_info in a write-back data cache:
+            # the CPU would not see the host's write, and the host's read-back would not show it.
+            raise RuntimeError("Cannot set the WR delays of a SoC-provided CPU from the host; "
+                "build them into the firmware instead.")
+        self.read_sfp_info(offset)
+        self.write_bytes(offset + SFP_INFO_DTX, struct.pack("<ii", dtx_ps, drx_ps))
+        info = self.read_sfp_info(offset)
+        if (info["dtx_ps"], info["drx_ps"]) != (dtx_ps, drx_ps):
+            raise RuntimeError("WR delay write did not read back.")
+        return info
 
     def load_firmware(self, data, firmware_cpu=None):
         if data.startswith(WR_BOOT_MAGIC):
@@ -329,7 +434,14 @@ def main():
     load = commands.add_parser("load-firmware")
     load.add_argument("file", type=Path)
     load.add_argument("--firmware-cpu", choices=tuple(CPU_TYPES.values()), help="Required for raw/legacy images.")
+    delays = commands.add_parser("delays", help="Read or set the WR link delays (dTx/dRx) in sfp_info.")
+    delays.add_argument("--elf", type=Path, required=True, help="wrc.elf of the running firmware.")
+    delays.add_argument("--tx", type=int, help="Transmit delay dTx to set, in ps.")
+    delays.add_argument("--rx", type=int, help="Receive delay dRx to set, in ps.")
+    delays.add_argument("--no-restart", action="store_true", help="Do not restart PTP after setting them.")
     args = parser.parse_args()
+    if args.command == "delays" and (args.tx is None) != (args.rx is None):
+        parser.error("--tx and --rx go together.")
     bus = RemoteClient(
         host             = args.host,
         port             = args.port,
@@ -357,6 +469,19 @@ def main():
                 wr.restart()
             elif args.command == "load-firmware":
                 wr.load_firmware(args.file.read_bytes(), args.firmware_cpu)
+            elif args.command == "delays":
+                offset = elf_symbol(args.elf.read_bytes(), "sfp_info")
+                if args.tx is None:
+                    result = wr.read_sfp_info(offset)
+                else:
+                    result = wr.write_delays(offset, args.tx, args.rx)
+                    if not args.no_restart:
+                        # WRPC reads the delays at "ptp start".
+                        with WRConsole(bus, prefix=args.uart_prefix).selected() as console:
+                            for command in ("ptp stop", "ptp start"):
+                                console.command(command)
+                    result["ptp_restarted"] = not args.no_restart
+                print(json.dumps(result, indent=2))
             else:
                 result = wr.status()
                 if args.command == "diagnose":
