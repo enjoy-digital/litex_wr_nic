@@ -151,6 +151,7 @@ def main():
 
     bus = CommUART(args.uart_port, args.uart_baudrate, csr_csv=args.csr_csv)
     bus.open()
+    tuner_enabled = None
     try:
         # Release the bus from the WR tuner and select the PLL0 channel.
         tuner_enabled = bus.regs.main_tuning_control.read()
@@ -204,9 +205,15 @@ def main():
         print(f"Outputs enable register: {regs[MS5351_OUTPUTS]:#04x} (bits 0/1 must be clear)")
         print(f"MS5351 PLL0 configuration matches the WR tuner assumptions ({pll_name})." if ok else
               f"MS5351 PLL0 configuration differs: run with --pll {args.pll} --restore or use the dock PLL console.")
+    except TimeoutError as error:
+        raise SystemExit(f"{error}: is {args.uart_port} the FPGA UART (USB tty numbers move when "
+            "the dock re-enumerates) and is the WR image loaded?")
     finally:
-        bus.regs.main_i2c_sel.write(0)
-        bus.regs.main_tuning_control.write(tuner_enabled)
+        # Give the bus back to the WR tuner, but only once its state was read: after a first
+        # read that timed out there is nothing to restore, and no UART to restore it with.
+        if tuner_enabled is not None:
+            bus.regs.main_i2c_sel.write(0)
+            bus.regs.main_tuning_control.write(tuner_enabled)
         bus.close()
 
 
