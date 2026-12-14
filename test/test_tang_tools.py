@@ -26,6 +26,7 @@ def load(name):
 
 pps    = load("tang_pps")
 relink = load("tang_relink")
+ms5351 = load("tang_ms5351")
 
 
 class Reg:
@@ -208,3 +209,36 @@ def test_relink_times_out_when_phy_stays_down():
     bench.regs.phy_status = Reg(read=lambda: 0x03)
     with pytest.raises(TimeoutError, match="phy_status=0x03"):
         relink.relink(relink.TangPHY(bench), timeout=0.05)
+
+
+# MS5351 -------------------------------------------------------------------------------------------
+
+class DeadUART:
+    """A CommUART whose FPGA does not answer: every CSR read times out."""
+    def __init__(self, *args, **kwargs):
+        self.writes = []
+        self.closed = False
+        def read():
+            raise TimeoutError("UART read timeout (0/4 bytes received).")
+        self.regs = SimpleNamespace(
+            main_tuning_control = Reg(read=read, write=lambda v: self.writes.append(v)),
+            main_i2c_sel        = Reg(read=read, write=lambda v: self.writes.append(v)),
+        )
+        DeadUART.last = self
+
+    def open(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def test_ms5351_reports_a_dead_uart_without_a_traceback(monkeypatch):
+    monkeypatch.setattr(ms5351, "CommUART", DeadUART)
+    monkeypatch.setattr("sys.argv", ["tang_ms5351.py", "--uart-port", "/dev/ttyUSB9"])
+    with pytest.raises(SystemExit) as error:
+        ms5351.main()
+    assert "UART read timeout" in str(error.value)
+    assert "/dev/ttyUSB9" in str(error.value)
+    # Nothing was read, so nothing is written back, and the port is closed.
+    assert DeadUART.last.writes == [] and DeadUART.last.closed
