@@ -129,6 +129,9 @@ class BaseSoC(LiteXWRNICSoC):
             sys_clk_freq = sys_clk_freq,
             rx_polarity  = 1,  # Inverted on Acorn.
             tx_polarity  = 0,  # Inverted on Acorn and on baseboard.
+            # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a
+            # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
+            link_down_reset_time = 2.0,
         )
         self.platform.add_period_constraint(self.ethphy0.txoutclk, 1e9/62.5e6)
         self.platform.add_period_constraint(self.ethphy0.rxoutclk, 1e9/62.5e6)
@@ -142,6 +145,9 @@ class BaseSoC(LiteXWRNICSoC):
             sys_clk_freq = sys_clk_freq,
             rx_polarity  = 1,  # Inverted on Acorn.
             tx_polarity  = 0,  # Inverted on Acorn and on baseboard.
+            # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a
+            # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
+            link_down_reset_time = 2.0,
         )
         self.platform.add_period_constraint(self.ethphy1.txoutclk, 1e9/62.5e6)
         self.platform.add_period_constraint(self.ethphy1.rxoutclk, 1e9/62.5e6)
