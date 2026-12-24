@@ -200,6 +200,7 @@ struct litepcie_device {
 	struct pci_dev *dev;                          /* PCI device */
 	struct platform_device *uart;                 /* UART platform device */
 	struct liteeth_device *liteeth_devs[NUM_ETHMACS]; /* LiteEth devices */
+	int board_idx;                                   /* Probe order, for unique MAC addresses */
 	resource_size_t bar0_size;                    /* Size of BAR0 */
 	phys_addr_t bar0_phys_addr;                   /* Physical address of BAR0 */
 	uint8_t *bar0_addr;                           /* Virtual address of BAR0 */
@@ -216,6 +217,7 @@ struct litepcie_device {
 
 static int litepcie_major;
 static int litepcie_minor_idx;
+static DEFINE_IDA(litepcie_board_ida); /* Board index (lowest free): gives each board its MACs. */
 static struct class *litepcie_class;
 static dev_t litepcie_dev_t;
 
@@ -289,6 +291,9 @@ static irqreturn_t litepcie_interrupt(int irq, void *data)
 #ifdef CSR_PCIE_MSI_CLEAR_ADDR
 	irq_vector = litepcie_readl(litepcie_dev, CSR_PCIE_MSI_VECTOR_ADDR);
 	irq_enable = litepcie_readl(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR);
+	/* A device that left the bus reads all ones: nothing valid to handle. */
+	if (irq_vector == 0xffffffff)
+		return IRQ_NONE;
 #else
 	/* Handle MSI MultiVector / MSI-X */
 	irq_vector = 0;
@@ -624,14 +629,21 @@ static int liteeth_napi_poll(struct napi_struct *napi, int budget)
 	work_done  = 0;
 	rx_pending = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_slots_addr);
 
+	/* A device that left the bus reads all ones: stop polling it. */
+	if (rx_pending == 0xffffffff) {
+		napi_complete_done(napi, 0);
+		return 0;
+	}
+
 	/* Process pending RX slots */
 	for (i = 0; i < liteeth_priv->num_rx_slots; i++) {
 		if (rx_pending & (1 << i)) {
 			/* Read the length of the pending slot */
 			length = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_length_addr + (i << 2));
 
-			/* Handle the RX interrupt for the slot */
-			liteeth_rx_interrupt(liteeth_priv->netdev, i, length);
+			/* Handle the RX interrupt for the slot (a length beyond the slot is not a frame) */
+			if (length <= liteeth_priv->slot_size)
+				liteeth_rx_interrupt(liteeth_priv->netdev, i, length);
 
 			/* Update the clear mask and work done count */
 			clear_mask |= 1 << i;
@@ -707,7 +719,8 @@ static int liteeth_init(struct litepcie_device *litepcie_dev, int index)
 
 	/* Set the hardware (MAC) address for the network device */
 	memcpy(mac_addr, liteeth_mac_addr_base, ETH_ALEN);
-	mac_addr[ETH_ALEN - 1] += index;  /* Ensure unique MAC address */
+	mac_addr[ETH_ALEN - 2] += litepcie_dev->board_idx; /* Unique per board (the first keeps the base) */
+	mac_addr[ETH_ALEN - 1] += index;                   /* Unique per MAC */
 	eth_hw_addr_set(netdev, mac_addr);
 
 	/* Assign interrupt numbers */
@@ -726,12 +739,16 @@ static int liteeth_init(struct litepcie_device *litepcie_dev, int index)
 #endif
 
 	/* Set the network interface name */
-	snprintf(netdev->name, IFNAMSIZ, "liteeth%d", index);
+	/* Name template: the kernel picks the next free liteethN, so several boards can coexist. */
+	strscpy(netdev->name, "liteeth%d", IFNAMSIZ);
 
 	/* Register the network device with the kernel */
 	err = register_netdev(netdev);
 	if (err) {
 		dev_err(&pdev->dev, "Failed to register netdev %d\n", err);
+		/* Undo this device's setup: the probe error path only cleans registered ones. */
+		netif_napi_del(&liteeth_priv->napi);
+		litepcie_dev->liteeth_devs[index] = NULL;
 		dma_free_coherent(&pdev->dev,
 						  liteeth_priv->num_tx_slots * liteeth_priv->slot_size,
 						  liteeth_priv->tx_buf,
@@ -1161,6 +1178,14 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 	dev_info(&dev->dev, "%d MSI IRQs allocated.\n", irqs);
 #endif
 
+	/* Board index (lowest free, returned on remove): later failures free it at fail2. */
+	ret = ida_alloc(&litepcie_board_ida, GFP_KERNEL);
+	if (ret < 0) {
+		pci_free_irq_vectors(dev);
+		goto fail1;
+	}
+	litepcie_dev->board_idx = ret;
+
 	litepcie_dev->irqs = 0;
 	for (i = 0; i < irqs; i++) {
 		int irq = pci_irq_vector(dev, i);
@@ -1251,8 +1276,12 @@ fail_eth_init:
 							  liteeth_priv->tx_buf_dma);
 		}
 	}
+	/* Free the IRQs requested above before their vectors. */
+	for (i = 0; i < litepcie_dev->irqs; i++)
+		free_irq(pci_irq_vector(dev, i), litepcie_dev);
 fail2:
 	pci_free_irq_vectors(dev);
+	ida_free(&litepcie_board_ida, litepcie_dev->board_idx);
 fail1:
 	return ret;
 }
@@ -1301,6 +1330,7 @@ static void litepcie_pci_remove(struct pci_dev *dev)
 #endif
 
 	pci_free_irq_vectors(dev);
+	ida_free(&litepcie_board_ida, litepcie_dev->board_idx);
 }
 
 /* PCI device ID table */
@@ -1349,11 +1379,33 @@ static const struct pci_device_id litepcie_pci_ids[] = {
 MODULE_DEVICE_TABLE(pci, litepcie_pci_ids);
 
 /* PCI driver structure */
+/* PCIe error recovery: detach the interfaces of a device that hit a fatal error instead of letting
+ * them read all ones from it, and report it as disconnected (no reset/resume support). */
+static pci_ers_result_t litepcie_error_detected(struct pci_dev *pdev, pci_channel_state_t state)
+{
+	struct litepcie_device *litepcie_dev = pci_get_drvdata(pdev);
+	int i;
+
+	dev_err(&pdev->dev, "PCIe error detected (channel state %d), detaching\n", state);
+	if (litepcie_dev) {
+		for (i = 0; i < NUM_ETHMACS; i++) {
+			if (litepcie_dev->liteeth_devs[i])
+				netif_device_detach(litepcie_dev->liteeth_devs[i]->netdev);
+		}
+	}
+	return PCI_ERS_RESULT_DISCONNECT;
+}
+
+static const struct pci_error_handlers litepcie_err_handler = {
+	.error_detected = litepcie_error_detected,
+};
+
 static struct pci_driver litepcie_pci_driver = {
-	.name     = LITEPCIE_NAME,
-	.id_table = litepcie_pci_ids,
-	.probe    = litepcie_pci_probe,
-	.remove   = litepcie_pci_remove,
+	.name        = LITEPCIE_NAME,
+	.id_table    = litepcie_pci_ids,
+	.probe       = litepcie_pci_probe,
+	.remove      = litepcie_pci_remove,
+	.err_handler = &litepcie_err_handler,
 };
 
 /* Module initialization function */
