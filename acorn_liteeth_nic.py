@@ -71,7 +71,7 @@ class CRG(LiteXModule):
 # BaseSoC ------------------------------------------------------------------------------------------
 
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, **kwargs):
+    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=4, pcie_device_id=None, **kwargs):
         # Platform ---------------------------------------------------------------------------------
         platform = sqrl_acorn.Platform(variant="cle-215+")
         platform.add_extension(sqrl_acorn._litex_acorn_baseboard_mini_io, prepend=True)
@@ -116,6 +116,10 @@ class BaseSoC(LiteXWRNICSoC):
             "Class_Code_Base"          : "02",
             "Class_Code_Sub"           : "00",
         })
+        # The Xilinx default ID (10ee:7021) is also claimed by other drivers (e.g. m2sdr), which then
+        # bind the NIC and write their own setup into its CSRs: a distinct ID avoids that.
+        if pcie_device_id is not None:
+            self.pcie_phy.update_config({"Device_ID": f"{pcie_device_id:04X}"})
         self.comb += ClockSignal("refclk_pcie").eq(self.pcie_phy.pcie_refclk)
         self.pcie_phy.use_external_qpll(qpll_channel=self.qpll.get_channel("pcie"))
         platform.toolchain.pre_placement_commands.append("reset_property LOC [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
@@ -149,7 +153,8 @@ class BaseSoC(LiteXWRNICSoC):
 
         # PCIe NIC ---------------------------------------------------------------------------------
 
-        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1])
+        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1],
+            eth_nrxslots = eth_rx_slots)
 
         # Leds -------------------------------------------------------------------------------------
 
@@ -169,6 +174,24 @@ class BaseSoC(LiteXWRNICSoC):
         self.specials += MultiReg(Cat(self.ethphy0.link_up, self.ethphy1.link_up),
             self.eth_link_status.status)
 
+        # PHY Clocking/Init Status (JTAGBone/PCIe-readable): shows whether the Ethernet reference
+        # PLL, the shared QPLL and each PHY's GTP init sequences completed (a link that stays down
+        # with these low needs more than a PHY reset).
+        self.eth_phy_status = CSRStatus(fields=[
+            CSRField("eth_pll_locked", description="156.25 MHz Ethernet reference PLL locked."),
+            CSRField("qpll_lock",      description="Shared QPLL (Ethernet channel) locked."),
+            CSRField("phy0_tx_done",   description="SFP0 GTP TX init sequence done."),
+            CSRField("phy0_rx_done",   description="SFP0 GTP RX init sequence done."),
+            CSRField("phy1_tx_done",   description="SFP1 GTP TX init sequence done."),
+            CSRField("phy1_rx_done",   description="SFP1 GTP RX init sequence done."),
+        ])
+        self.specials += MultiReg(Cat(
+            self.crg.eth_pll.locked,
+            self.qpll.get_channel("eth").lock,
+            self.ethphy0.tx_init.done, self.ethphy0.rx_init.done,
+            self.ethphy1.tx_init.done, self.ethphy1.rx_init.done,
+        ), self.eth_phy_status.status)
+
 # Build --------------------------------------------------------------------------------------------
 
 def main():
@@ -181,13 +204,17 @@ def main():
     parser.add_argument("--flash", action="store_true", help="Flash bitstream.")
 
     parser.add_argument("--output-dir", default=None, help="Build directory.")
+    parser.add_argument("--pcie-device-id", default=None, type=lambda v: int(v, 16),
+        help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
+    parser.add_argument("--eth-rx-slots", default=4, type=int,
+        help="RX slots (2 KB each) per Ethernet port (default: 4; the driver must be built with the headers of the same build).")
     parser.add_argument("--skip-software-headers", action="store_true",
         help="Do not overwrite the checked-in PCIe software headers.")
     args = parser.parse_args()
 
     # Build SoC.
     # ----------
-    soc = BaseSoC()
+    soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, pcie_device_id=args.pcie_device_id)
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))
