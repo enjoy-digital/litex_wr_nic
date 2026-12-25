@@ -157,6 +157,129 @@ after loading. The FPGA reaches
 the chip through the dock's 8-way I2C multiplexer (channel 3); the same host
 path with `main_i2c_sel` selects the SFP0/SFP1 EEPROMs on channels 0/1.
 
+## PCIe NIC
+
+`tang_mega_138k_pro_liteeth_nic.py --with-pcie` builds a LitePCIe/LiteEth NIC:
+the dock's PCIe x4 edge (Gowin hard controller, LitePCIe `GW5APCIEPHY`, 64-bit
+core datapath, MSI) carries LiteEth MACs to the host, through the NIC driver in
+`litex_wr_nic/software/kernel`, as on the Acorn. The MAC is on an SFP cage
+(`--sfp 0`, `1` or `both`, see below) or on the dock's RJ45 port
+(`--eth-phy rgmii`: RGMII PHY, 25 MHz reference from the FPGA on `ephy_clk`).
+It has no White Rabbit and no PTM (the Gowin IP has none). UARTBone stays on the
+debugger UART for host-less checks; LED 0 shows the PCIe link.
+
+```sh
+python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --sfp both --with-spi-flash \
+    --pcie-serdes-csr <x4.csr> --output-dir build/tang-pcie-nic
+```
+
+- Needs LiteEth #346/#348 (link-down PHY reset) and, in LitePCIe, #277 (TX byte
+  enables), #278 (straddled RX TLPs) and the MSI request fix of #272: without
+  them the hard IP sends malformed completions, RX TLPs get lost and interrupts
+  stop.
+- The GW5 SerDes needs a configuration (`.csr`) for the PCIe quad (Q0, reference
+  clock Q0 REFCLK0 from the slot), and the LitePCIe IP does not provide one yet
+  (LitePCIe PR #272 generates it). `--pcie-serdes-csr` loads one with `set_csr`;
+  its trailer sets the IDs (`0xb000c8`), class (`0xb000cc`) and BAR0 size
+  (`0xb00048`, 1 MB). Without it Gowin stops with `CM2031`. The x4 `.csr` of
+  PCIe-Lab-on-Chip (Gowin template plus this trailer) was used here.
+- The PLL outputs are declared on the PLL pins, the 125 MHz PCIe clock as
+  `pcie_clk`, which LitePCIe's false paths name; `serdesRetiming` is enabled.
+- The IP enumerates as Gowin `22c2:1100`, which the driver already lists; its
+  class is 05/80 unless the `.csr` changes it to 02/00.
+- In a slot, JTAG does not work (A5-A8): build with `--with-spi-flash` and
+  update the flash through the design (see "Updating in a slot").
+- The script writes the PCIe software headers into the driver directory unless
+  `--skip-software-headers`.
+- Timing at the default 75 MHz system clock is placement-dependent with
+  Gowin 1.9.12: try `place_option` 0-4 (and `route_option`) in `run.tcl` when a
+  build misses it.
+
+Tested in a PC x16 slot (Linux 6.8, 5 GT/s x4 after retraining the root port):
+on the RJ45 port, with the PHY in loopback, 375000 frames compared byte for byte
+with 0 errors (about 470 Mbit/s), no AER errors and no TX timeouts.
+
+### SFP NIC
+
+`--with-pcie --eth-phy 1000basex --sfp N` puts the MAC on SFP N (Q1 lane N,
+LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
+
+- Gowin PnR only accepts a GW5 quad in the same Verilog module as the
+  `GTR12_UPAR`/`GTR12_PMAC` the PCIe IP uses (otherwise `PA2056` on every quad
+  pin). `GW5APCIEPHYQ1` (`litex_wr_nic/gateware/gw5_pcie_serdes.py`) therefore
+  regenerates the SerDes wrapper with `GowinModGen` (PCIe on Q0 plus a
+  Customized PHY on Q1 lane N, as the Gowin IDE does), supplies the Customized
+  PHY module as plain wiring, and connects the LiteEth lane to its ports; the
+  LiteEth quad instance is dropped.
+- Gowin takes one SerDes configuration for all quads. The script writes the
+  1000BASE-X lane configuration first, then the PCIe `.csr` without its Q1 writes
+  (`combine_serdes_csr`). With the PCIe writes first and the lane writes after
+  them, the receiver CDR never locked.
+- The PHY resets itself when the link stays down 2 s (`ethphy_link_resets`
+  counts these resets): after the host loads the driver, the lane sometimes
+  stays locked but not aligned until a PHY reset.
+- LEDs 1-3 show the SFP status (PLL, CDR, link).
+- `--sfp both` gives one NIC interface per cage (two MACs and DMAs, PHYs
+  `ethphy0`/`ethphy1`, CSRs `sfp0_*`/`sfp1_*`, LEDs 1/2 = SFP0/SFP1 link). LiteEth
+  configures one lane at a time (the other lane disabled), so the two lanes use a
+  configuration generated with Gowin's generator from LiteEth's TOML with both
+  lanes enabled (`litex_wr_nic/gateware/gw5_q1_dual_config.py`, which gives the
+  command); each lane's registers end as in LiteEth's configuration for that lane.
+  The CSR space grows to 64 locations for the extra cores. Tested against the
+  Acorn's two SFP ports: both links up, 30000 frames each way on each port with
+  0 errors, both ports at once with 0 errors, and with the Acorn's SFP1 PHY held
+  in reset only SFP1 went down, reset itself every 2 s and relinked.
+
+Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
+0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed
+frame tails, fixed by litex_wr_nic #127).
+
+### Updating in a slot
+
+In a slot, JTAG does not work (and JTAG-SPI flash writes corrupt the flash), so
+new images go to the SPI flash through the running design
+(`--with-spi-flash`): over PCIe from the host, or over UARTBone.
+
+```sh
+# Over PCIe, on the host (root; BAR0 through sysfs, the NIC driver can stay loaded):
+python3 tools/tang_flash.py --pcie 0000:01:00.0 --csr-csv <running image>/csr.csv \
+    --bin <new image>/gateware/impl/pnr/project.bin
+# Over UARTBone:
+litex_server --uart --uart-port /dev/ttyUSBx --uart-baudrate 115200
+python3 tools/tang_flash.py --csr-csv <running image>/csr.csv \
+    --bin <new image>/gateware/impl/pnr/project.bin
+```
+
+Over PCIe, BAR0 maps the CSRs only, so the tool programs pages with LiteSPI's
+master CSRs (the SPI clock, 7.5 MHz, sets the pace): erase, program and verify
+of a 4.8 MB image take about 30 s, against about 15 min over UARTBone (which
+programs through the memory-mapped flash window). BAR0 accesses must be 32-bit:
+a byte access to a FIFO register such as `master_rxtx` acts as a whole access.
+
+`--with-spi-flash` also adds `FPGAReload`: writing `0xac` to `reload_reconfig`
+pulls RECONFIG_N (AE16, where Gowin only allows an output buffer) low for 1 ms,
+1 s after the write, and the FPGA reloads from the flash. With `--reload` the
+tool starts the new image without the SoM RESET key:
+
+- over PCIe, unload the driver first: the tool writes `reload_reconfig`,
+  removes the device within the delay (so the link drop is not a surprise to
+  the host), then rescans the bus;
+- over UARTBone, unload the driver and remove the device first, and rescan once
+  the new image runs.
+
+After the rescan the link can come back at 2.5 GT/s; retrain the root port for
+5 GT/s (`setpci -s <root port> CAP_EXP+0x10.w=0x0020:0x0020`).
+
+Tested in the slot (Linux 6.8): `--pcie --reload` wrote, verified and started a
+4.8 MB image in 35 s (erase 8 s, program 18 s, verify 5 s), with no AER error;
+the scratch register then read its reset value and both SFP ports carried
+traffic again with 0 errors. Writing over PCIe with the driver loaded and
+traffic running also worked.
+
+RECONFIG_N must not be driven from a register: one whose power-up value pulls
+the pin low reloads the FPGA at every wake-up, in a loop that also blocks PCIe,
+UARTBone and JTAG in the slot (JTAG works again with the host powered off).
+
 ## SFP module identification
 
 WRPC bit-bangs the module EEPROM (SFF-8472 A0h) from its own GPIO, but on

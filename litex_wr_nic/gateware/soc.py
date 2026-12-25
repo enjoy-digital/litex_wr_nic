@@ -93,7 +93,8 @@ class LiteXWRNICSoC(SoCMini):
 
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
-    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True):
+    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
+        with_ptm=True):
         # PCIe MSIs.
         # ----------
         pcie_msis = {}
@@ -112,7 +113,7 @@ class LiteXWRNICSoC(SoCMini):
             with_dma_buffering   = False,
             with_dma_loopback    = False,
             with_dma_table       = False,
-            with_ptm             = True,
+            with_ptm             = with_ptm, # PHYs without PTM support (Gowin) disable it.
             with_msi             = True,
             msis                 = pcie_msis,
         )
