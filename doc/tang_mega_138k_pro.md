@@ -245,6 +245,22 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
     overflow (`ethmac2_sram_writer_errors` grows), as on the Acorn.
   - Without #127 the RJ45 port received about 0.2% of its frames as zeros (TCP into
     the Tang fell to 176 Mbit/s).
+- `--sfp-2500` (with `--sfp both`) runs both cages at 2500BASE-X
+  (`litex_wr_nic/gateware/gw5_2500basex.py`). The lanes run at 3.125 Gb/s in raw
+  20-bit mode with the 1:2 gearbox (four code-groups per 78.125 MHz clock), with
+  8b/10b in fabric and LiteEth's 32-bit PCS; a one-code-group PCS would need
+  312.5 MHz. The RX words are rotated so ordered sets start at byte 0, as that PCS
+  expects. The SerDes configuration (`gw5_q1_2500_config.py`) comes from Gowin's
+  generator. Timing met with `place_option 3` (lane clocks 84-99 MHz). Tested over
+  the DAC cables against an Acorn with LiteEth's `A7_2500BASEX` on both ports
+  (`acorn_liteeth_nic.py --eth-2500`, loaded into RAM: that build misses timing at
+  312.5 MHz). Results:
+  - Both links come up at 2.5G and pass ping, with 0 CRC errors on either end.
+  - TCP, one link at a time: about 1.1 Gbit/s in each direction.
+  - UDP: 0 lost up to 1.19 Gbit/s, the most the host sent.
+  - Both links at once share about 1.1-1.25 Gbit/s. The limit is the boards'
+    DMA/driver path to the host (the three 1G ports together also reached
+    1.32 Gbit/s), not the links.
 
 Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
 0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed
