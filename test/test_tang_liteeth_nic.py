@@ -184,6 +184,46 @@ print(json.dumps(dict(
     assert r["csr_aw"] == 15
 
 
+@pytest.mark.parametrize("sfp", [[0, 1], 1])
+def test_pcie_nic_on_the_sfp_ports_and_the_rj45_port(tmp_path, sfp):
+    """--with-rj45: the RJ45 port as the last NIC interface, after the SFP ports."""
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_phy="1000basex", sfp={sfp!r}, with_pcie=True, pcie_serdes_csr={str(csr)!r},
+    with_rj45=True)
+names = ("ethphy", "ethphy0", "ethphy1", "ethphy2", "ethmac0", "ethmac1", "ethmac2",
+    "pcie_dma0", "pcie_dma1", "pcie_dma2", "rj45_rx_clk_freq")
+print(json.dumps(dict(
+    modules = [n for n in names if hasattr(soc, n)],
+    rj45    = soc.ethphys.index(soc.rj45_phy),
+    mem_map = {{n: soc.mem_map.get(n) for n in ("ethmac0", "ethmac1", "ethmac2")}},
+    q1      = soc.pcie_phy.q1_lanes,
+    csr_aw  = soc.csr.address_width,
+    ephy    = any(isinstance(s, target.Instance) and s.of == "CLKDIV" for s in soc.crg._fragment.specials),
+)))
+""")
+    nsfps = 2 if isinstance(sfp, list) else 1
+    phys  = [f"ethphy{i}" for i in range(nsfps + 1)]
+    macs  = [f"ethmac{i}" for i in range(nsfps + 1)]
+    dmas  = [f"pcie_dma{i}" for i in range(nsfps + 1)]
+    assert r["modules"] == phys + macs + dmas + ["rj45_rx_clk_freq"]
+    assert r["rj45"] == nsfps
+    assert r["q1"] == (sfp if isinstance(sfp, list) else [sfp])
+    assert r["csr_aw"] == 15
+    # The RJ45 PHY takes its 25 MHz reference from the FPGA.
+    assert r["ephy"]
+    if nsfps == 2:
+        assert r["mem_map"] == {"ethmac0": 0x2_0000, "ethmac1": 0x4_0000, "ethmac2": 0x6_0000}
+
+
+def test_rj45_as_an_extra_port_needs_an_sfp_pcie_nic():
+    with pytest.raises(ValueError, match="with-rj45"):
+        target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_rj45=True)
+    with pytest.raises(ValueError, match="with-rj45"):
+        target.BaseSoC(eth_phy="rgmii", with_pcie=True, with_rj45=True)
+
+
 def test_both_sfp_ports_need_pcie():
     with pytest.raises(ValueError):
         target.BaseSoC(eth_phy="1000basex", sfp=[0, 1])

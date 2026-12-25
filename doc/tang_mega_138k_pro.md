@@ -229,6 +229,10 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   Acorn's two SFP ports: both links up, 30000 frames each way on each port with
   0 errors, both ports at once with 0 errors, and with the Acorn's SFP1 PHY held
   in reset only SFP1 went down, reset itself every 2 s and relinked.
+- `--with-rj45` adds the RJ45 port as one more NIC interface after the SFP
+  ports (`--sfp both --with-rj45`: three MACs and DMAs, PHYs `ethphy0`-`ethphy2`,
+  the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing met with
+  `place_option 2` (sys 75.1 MHz, RGMII clock 140 MHz); options 3 and 4 failed.
 
 Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
 0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed

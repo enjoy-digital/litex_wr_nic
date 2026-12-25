@@ -33,6 +33,8 @@ PCIe NIC CSRs: pcie_phy_link_status (status, rate, width, ltssm). LEDs: 0 = PCIe
 an SFP port 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. `--sfp both` (PCIe only) gives one
 NIC interface per SFP cage, with the two-lane SerDes configuration (gw5_q1_dual_config.py), CSRs
 ethphy0/1 and sfp0_/sfp1_ link events and clock meters; LEDs 1/2 = SFP0/SFP1 link up.
+`--with-rj45` (PCIe on SFP) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both
+SFP cages), its receive clock in rj45_rx_clk_freq.
 """
 
 import argparse
@@ -178,7 +180,10 @@ class FPGAReload(LiteXModule):
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_phy="1000basex", sfp=0, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False):
+        with_spi_flash=False, with_rj45=False):
+        if with_rj45 and (eth_phy != "1000basex" or not with_pcie):
+            raise ValueError("The RJ45 port as an extra NIC interface (--with-rj45) needs an SFP "
+                "port and --with-pcie (--eth-phy rgmii alone gives an RJ45-only NIC).")
         if with_pcie and eth_phy == "1000basex" and pcie_serdes_csr is None:
             raise ValueError("An SFP port with PCIe needs the PCIe SerDes configuration "
                 "(--pcie-serdes-csr) to combine with the SFP lane's.")
@@ -194,18 +199,20 @@ class BaseSoC(LiteXWRNICSoC):
 
         # CRG / SoC --------------------------------------------------------------------------------
         pcie_pads = platform.request("pcie") if with_pcie else None
-        self.crg = CRG(platform, sys_clk_freq, with_pcie=with_pcie, with_rgmii=eth_phy == "rgmii")
+        self.crg = CRG(platform, sys_clk_freq, with_pcie=with_pcie, with_rgmii=eth_phy == "rgmii" or with_rj45)
         if with_pcie:
             port  = "RJ45" if eth_phy == "rgmii" else "+".join(f"SFP{n}" for n in sfps)
+            port += "+RJ45" if with_rj45 else ""
             ident = f"LitePCIe/LiteEth NIC with Tang Mega 138K Pro ({port})"
         elif eth_phy == "rgmii":
             ident = "LiteEth RGMII link check on Tang Mega 138K Pro (RJ45)"
         else:
             ident = "LiteEth 1000BASE-X link check on Tang Mega 138K Pro ({})".format(
                 "+".join(f"SFP{n}" for n in sfps))
-        # Both SFP cages need more CSR locations than the default 32 (most are reserved for the
-        # White Rabbit cores): 64, the CSR space still ending at ethmac0 (0x20000).
-        csr_kwargs = {"csr_address_width": 15} if eth_phy == "1000basex" and len(sfps) > 1 else {}
+        # Several NIC interfaces need more CSR locations than the default 32 (most are reserved
+        # for the White Rabbit cores): 64, the CSR space still ending at ethmac0 (0x20000).
+        nports     = (len(sfps) if eth_phy == "1000basex" else 1) + with_rj45
+        csr_kwargs = {"csr_address_width": 15} if nports > 1 else {}
         LiteXWRNICSoC.__init__(self, platform, sys_clk_freq, ident=ident, ident_version=True,
             **csr_kwargs)
         self.add_uartbone(baudrate=115200)
@@ -247,9 +254,11 @@ class BaseSoC(LiteXWRNICSoC):
             )
             self.ethphys = [self.ethphy]
         else:
-            # One PHY per SFP cage (Q1 lane n for SFP n). With both cages, the PHYs are ethphy0/1.
+            # One PHY per SFP cage (Q1 lane n for SFP n). With several NIC interfaces, the PHYs are
+            # ethphy0/1/.. in NIC interface order: the MACs name their PHY clock domains after the
+            # PHY index (see add_pcie_nic).
             self.ethphys = []
-            for n in sfps:
+            for i, n in enumerate(sfps):
                 sfp_pads = platform.request("sfp", n)
                 self.comb += sfp_pads.tx_disable.eq(0)
                 # Reset the PHY when the link stays down 2 s: after the link partner resets, the
@@ -259,7 +268,7 @@ class BaseSoC(LiteXWRNICSoC):
                     link_down_reset_time = 2.0,
                 )
                 ethphy.pcs.add_csr(sys_clk_freq)
-                self.add_module(name="ethphy" if len(sfps) == 1 else f"ethphy{n}", module=ethphy)
+                self.add_module(name="ethphy" if nports == 1 else f"ethphy{i}", module=ethphy)
                 self.ethphys.append(ethphy)
                 platform.add_period_constraint(ethphy.cd_eth_tx.clk, 1e9/125e6)
                 platform.add_period_constraint(ethphy.cd_eth_rx.clk, 1e9/125e6)
@@ -269,6 +278,17 @@ class BaseSoC(LiteXWRNICSoC):
             if len(sfps) > 1:
                 platform.add_false_path_constraints(*[cd.clk for phy in self.ethphys
                     for cd in (phy.cd_eth_tx, phy.cd_eth_rx)])
+            if with_rj45:
+                # The RJ45 port as the last NIC interface, after the SFP ports.
+                ethphy = LiteEthPHYRGMII(
+                    clock_pads = platform.request("eth_clocks"),
+                    pads       = platform.request("eth"),
+                    tx_delay   = 2e-9,
+                    rx_delay   = 2e-9,
+                )
+                self.add_module(name=f"ethphy{len(self.ethphys)}", module=ethphy)
+                self.ethphys.append(ethphy)
+                self.rj45_phy = ethphy
 
         # PCIe NIC ---------------------------------------------------------------------------------
         if with_pcie:
@@ -360,6 +380,10 @@ class BaseSoC(LiteXWRNICSoC):
                     module=FreqMeter(int(sys_clk_freq), clk=ethphy.cd_eth_tx.clk))
                 self.add_module(name=f"{prefix}rx_clk_freq",
                     module=FreqMeter(int(sys_clk_freq), clk=ethphy.cd_eth_rx.clk))
+            if with_rj45:
+                # The RJ45 PHY's receive clock gives its link speed (125/25/2.5 MHz).
+                self.rj45_rx_clk_freq = FreqMeter(int(sys_clk_freq),
+                    clk=self.rj45_phy.crg.cd_eth_rx.clk)
         else:
             self.rx_clk_freq = FreqMeter(int(sys_clk_freq), clk=ClockSignal("eth_rx"))
 
@@ -375,7 +399,7 @@ class BaseSoC(LiteXWRNICSoC):
             else:
                 # Both cages: LEDs 1/2 = SFP0/SFP1 link up (LED 0 = PCIe link with PCIe).
                 status = Signal(2)
-                self.specials += MultiReg(Cat(*[phy.link_up for phy in self.ethphys]), status)
+                self.specials += MultiReg(Cat(*[phy.link_up for phy in self.ethphys[:2]]), status)
                 for i in range(2):
                     self.comb += platform.request("led_n", 1 + i).eq(~status[i])
 
@@ -390,6 +414,8 @@ def main():
         help="Ethernet port: SFP (1000basex, default) or the dock's RJ45 port (rgmii).")
     parser.add_argument("--sfp",        default="0", choices=["0", "1", "both"],
         help="SFP cage: 0 (default), 1, or both (one NIC interface per cage).")
+    parser.add_argument("--with-rj45",  action="store_true",
+        help="With --with-pcie on SFP: the RJ45 port as one more NIC interface, after the SFP ports.")
     parser.add_argument("--with-pcie",  action="store_true",
         help="PCIe NIC on the dock's PCIe x4 edge (on the SFP port, or RJ45 with --eth-phy rgmii).")
     parser.add_argument("--pcie-serdes-csr", default=None,
@@ -411,7 +437,8 @@ def main():
         soc = BaseSoC(eth_phy=args.eth_phy, sfp=sfp, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
-            analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
+            analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"),
+            with_rj45=args.with_rj45)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, output_dir=args.output_dir,

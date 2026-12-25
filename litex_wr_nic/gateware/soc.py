@@ -72,6 +72,7 @@ class LiteXWRNICSoC(SoCMini):
         "csr"      : 0x0000_0000,
         "ethmac0"  : 0x0002_0000,
         "ethmac1"  : 0x0004_0000,
+        "ethmac2"  : 0x0006_0000,
     }
 
     # Add White Rabbit Core ------------------------------------------------------------------------
