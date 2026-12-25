@@ -231,8 +231,20 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   in reset only SFP1 went down, reset itself every 2 s and relinked.
 - `--with-rj45` adds the RJ45 port as one more NIC interface after the SFP
   ports (`--sfp both --with-rj45`: three MACs and DMAs, PHYs `ethphy0`-`ethphy2`,
-  the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing met with
-  `place_option 2` (sys 75.1 MHz, RGMII clock 140 MHz); options 3 and 4 failed.
+  the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing is tight: with
+  litex_wr_nic #127 it met with `place_option 4` and `route_option 1` only (out of
+  12 tries). Tested in the PC, the RJ45 port on a USB 1G adapter (crossover cable,
+  1000 Mb/s full duplex) and the SFP ports on an Acorn, each Tang interface in its
+  own network namespace, with iperf3:
+  - TCP, one link at a time: about 704 Mbit/s from the Tang on each port; into the
+    Tang 668 Mbit/s on each SFP port and 897 Mbit/s on RJ45.
+  - UDP into the Tang: 0 lost at 100 and 600 Mbit/s on each port, and at the
+    highest rate reached (735 Mbit/s SFP, 935 Mbit/s RJ45).
+  - All three ports sending at once: 449 + 455 + 419 Mbit/s.
+  - Full duplex, RJ45 alone: 618 Mbit/s out, 356 Mbit/s in. The receive slots
+    overflow (`ethmac2_sram_writer_errors` grows), as on the Acorn.
+  - Without #127 the RJ45 port received about 0.2% of its frames as zeros (TCP into
+    the Tang fell to 176 Mbit/s).
 
 Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
 0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed
