@@ -153,7 +153,7 @@ class GW5APCIEPHYQ1(GW5APCIEPHY):
             f"i_{p}pcs_tx_rst_i"      : serdes.reset,
             f"i_{p}tx_clk_i"          : serdes.tx_clk,
             f"i_{p}rx_clk_i"          : serdes.rx_clk,
-            f"i_{p}tx_data_i"         : Cat(serdes.tx_data, Constant(0, 70)),
+            f"i_{p}tx_data_i"         : Cat(serdes.tx_data, Constant(0, 80 - len(serdes.tx_data))),
             f"i_{p}tx_fifo_wren_i"    : 1,
             f"i_{p}rx_fifo_rden_i"    : ~serdes.rx_empty,
             f"o_{p}tx_pcs_clkout_o"   : serdes.tx_clk,

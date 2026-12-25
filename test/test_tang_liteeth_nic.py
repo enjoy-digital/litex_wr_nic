@@ -217,6 +217,40 @@ print(json.dumps(dict(
         assert r["mem_map"] == {"ethmac0": 0x2_0000, "ethmac1": 0x4_0000, "ethmac2": 0x6_0000}
 
 
+def test_pcie_nic_on_both_sfp_ports_at_2500basex(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_pcie=True, pcie_serdes_csr={str(csr)!r},
+    sfp_2500=True)
+print(json.dumps(dict(
+    tcl     = soc.platform.toolchain.additional_tcl_commands,
+    phys    = [type(p).__name__ for p in soc.ethphys],
+    dw      = [p.dw for p in soc.ethphys],
+    q1      = soc.pcie_phy.q1_lanes,
+    tx_data = [len(soc.pcie_phy.ip_params[f"i_Customized_PHY_Top_q1_ln{{n}}_tx_data_i"]) for n in (0, 1)],
+)))
+""")
+    assert r["phys"] == ["GW5_2500BASEX"]*2 and r["dw"] == [32, 32]
+    assert r["q1"] == [0, 1] and r["tx_data"] == [80, 80]
+    tcl = r["tcl"]
+    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_1000basex.csr"]
+    content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
+    # Both lanes' PLLs at 3.125 Gb/s (as generated from serdes_2500_toml()), then PCIe Q0.
+    assert "0x90a00c,0x107D0208" in content and "0x90a20c,0x107D0208" in content
+    assert content.index("0x90a20c") < content.index("0x808760,0x0041C010")
+    assert "0x9003a6" not in content
+
+
+def test_2500basex_needs_both_sfp_ports_and_pcie(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    with pytest.raises(ValueError, match="sfp-2500"):
+        target.BaseSoC(eth_phy="1000basex", sfp=0, with_pcie=True, pcie_serdes_csr=str(csr), sfp_2500=True)
+    with pytest.raises(ValueError, match="sfp-2500"):
+        target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], sfp_2500=True)
+
+
 def test_rj45_as_an_extra_port_needs_an_sfp_pcie_nic():
     with pytest.raises(ValueError, match="with-rj45"):
         target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_rj45=True)

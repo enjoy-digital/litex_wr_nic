@@ -33,6 +33,7 @@ PCIe NIC CSRs: pcie_phy_link_status (status, rate, width, ltssm). LEDs: 0 = PCIe
 an SFP port 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. `--sfp both` (PCIe only) gives one
 NIC interface per SFP cage, with the two-lane SerDes configuration (gw5_q1_dual_config.py), CSRs
 ethphy0/1 and sfp0_/sfp1_ link events and clock meters; LEDs 1/2 = SFP0/SFP1 link up.
+`--sfp-2500` (with `--sfp both --with-pcie`) runs both cages at 2500BASE-X (gw5_2500basex.py).
 `--with-rj45` (PCIe on SFP) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both
 SFP cages), its receive clock in rj45_rx_clk_freq.
 """
@@ -67,6 +68,8 @@ from litepcie.software import generate_litepcie_software_headers
 from litex_wr_nic.gateware.soc import LiteXWRNICSoC
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
+from litex_wr_nic.gateware.gw5_q1_2500_config import serdes_2500_csr
+from litex_wr_nic.gateware.gw5_2500basex import GW5_2500BASEX
 
 # SerDes Configuration -----------------------------------------------------------------------------
 
@@ -180,7 +183,10 @@ class FPGAReload(LiteXModule):
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_phy="1000basex", sfp=0, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False, with_rj45=False):
+        with_spi_flash=False, with_rj45=False, sfp_2500=False):
+        if sfp_2500 and (eth_phy != "1000basex" or not with_pcie or isinstance(sfp, int) or sorted(sfp) != [0, 1]):
+            raise ValueError("2500BASE-X (--sfp-2500) is only supported on both SFP cages "
+                "(--sfp both) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
         if with_rj45 and (eth_phy != "1000basex" or not with_pcie):
             raise ValueError("The RJ45 port as an extra NIC interface (--with-rj45) needs an SFP "
                 "port and --with-pcie (--eth-phy rgmii alone gives an RJ45-only NIC).")
@@ -202,6 +208,7 @@ class BaseSoC(LiteXWRNICSoC):
         self.crg = CRG(platform, sys_clk_freq, with_pcie=with_pcie, with_rgmii=eth_phy == "rgmii" or with_rj45)
         if with_pcie:
             port  = "RJ45" if eth_phy == "rgmii" else "+".join(f"SFP{n}" for n in sfps)
+            port += " 2500BASE-X" if sfp_2500 else ""
             port += "+RJ45" if with_rj45 else ""
             ident = f"LitePCIe/LiteEth NIC with Tang Mega 138K Pro ({port})"
         elif eth_phy == "rgmii":
@@ -263,15 +270,16 @@ class BaseSoC(LiteXWRNICSoC):
                 self.comb += sfp_pads.tx_disable.eq(0)
                 # Reset the PHY when the link stays down 2 s: after the link partner resets, the
                 # SerDes comma aligner can stay unaligned (CDR locked) until a PHY reset.
-                ethphy = GW5_1000BASEX(platform, lane=n,
+                ethphy_cls = GW5_2500BASEX if sfp_2500 else GW5_1000BASEX
+                ethphy = ethphy_cls(platform, lane=n,
                     sys_clk_freq         = sys_clk_freq,
                     link_down_reset_time = 2.0,
                 )
                 ethphy.pcs.add_csr(sys_clk_freq)
                 self.add_module(name="ethphy" if nports == 1 else f"ethphy{i}", module=ethphy)
                 self.ethphys.append(ethphy)
-                platform.add_period_constraint(ethphy.cd_eth_tx.clk, 1e9/125e6)
-                platform.add_period_constraint(ethphy.cd_eth_rx.clk, 1e9/125e6)
+                platform.add_period_constraint(ethphy.cd_eth_tx.clk, 1e9/ethphy.tx_clk_freq)
+                platform.add_period_constraint(ethphy.cd_eth_rx.clk, 1e9/ethphy.rx_clk_freq)
                 # sys is the clk50 pad itself or, with PCIe, a PLL output declared on the PLL pin.
                 sys_clk = self.crg.cd_sys.clk if with_pcie else platform.lookup_request("clk50")
                 platform.add_false_path_constraints(sys_clk, ethphy.cd_eth_tx.clk, ethphy.cd_eth_rx.clk)
@@ -326,8 +334,13 @@ class BaseSoC(LiteXWRNICSoC):
                     i = tcl.index("set_csr gw5_1000basex.csr")
                     lane_csrs.append(tcl[i - 2][len("puts -nonewline $serdes_csr {"):-1])
                     del tcl[i - 3:i + 1]
-                assert len(lane_csrs) == len(sfps)
-                lane_csr = lane_csrs[0] if len(sfps) == 1 else dual_serdes_csr
+                if sfp_2500:
+                    # GW5_2500BASEX writes no lane configuration: both lanes at 3.125 Gb/s.
+                    assert not lane_csrs
+                    lane_csr = serdes_2500_csr
+                else:
+                    assert len(lane_csrs) == len(sfps)
+                    lane_csr = lane_csrs[0] if len(sfps) == 1 else dual_serdes_csr
                 with open(pcie_serdes_csr) as f:
                     gw5_add_serdes_csr(platform, "gw5_pcie_1000basex.csr",
                         combine_serdes_csr(f.read(), lane_csr))
@@ -414,6 +427,8 @@ def main():
         help="Ethernet port: SFP (1000basex, default) or the dock's RJ45 port (rgmii).")
     parser.add_argument("--sfp",        default="0", choices=["0", "1", "both"],
         help="SFP cage: 0 (default), 1, or both (one NIC interface per cage).")
+    parser.add_argument("--sfp-2500",   action="store_true",
+        help="With --with-pcie --sfp both: 2500BASE-X (3.125 Gb/s) on both SFP cages instead of 1000BASE-X.")
     parser.add_argument("--with-rj45",  action="store_true",
         help="With --with-pcie on SFP: the RJ45 port as one more NIC interface, after the SFP ports.")
     parser.add_argument("--with-pcie",  action="store_true",
@@ -438,7 +453,7 @@ def main():
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"),
-            with_rj45=args.with_rj45)
+            with_rj45=args.with_rj45, sfp_2500=args.sfp_2500)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, output_dir=args.output_dir,
