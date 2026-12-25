@@ -547,6 +547,12 @@ busy:
 	/* If the device is busy, stop the queue */
 	netif_stop_queue(netdev);
 
+	/* The TX interrupt that wakes the queue may have been handled before the queue was stopped:
+	 * check again, else the queue would stay stopped until the TX watchdog. */
+	smp_mb();
+	if (litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_reader_ready_addr))
+		netif_wake_queue(netdev);
+
 	return NETDEV_TX_BUSY;
 }
 
