@@ -139,14 +139,14 @@ identification or a calibration database match.
 
 | Target | `--eth-ports` (default) | `--sfp-phy` |
 | --- | --- | --- |
-| `acorn_liteeth_nic.py` (Baseboard Mini) | `sfp0`, `sfp1` (`sfp0,sfp1`) | `1000basex`, `2500basex` |
-| `acorn_liteeth_nic.py --baseboard standard` | `sfp0` (`sfp0`) | `1000basex`, `2500basex` |
+| `acorn_liteeth_nic.py` (Baseboard Mini) | `sfp0`, `sfp1` (`sfp0,sfp1`) | `1000basex`, `2500basex`, `5gbaser` |
+| `acorn_liteeth_nic.py --baseboard standard` | `sfp0` (`sfp0`) | `1000basex`, `2500basex`, `5gbaser` |
 | `tang_mega_138k_pro_liteeth_nic.py` | `sfp0`, `sfp1`, `rj45`; SFP cages first, several with `--with-pcie` (`sfp0`) | `1000basex`, `2500basex` (both cages, PCIe) |
 | `spec_a7_liteeth_nic.py` | `sfp0` or `sfp1`, one at a time (`sfp0`) | `1000basex` |
 
-`5gbaser` (5.15625 Gb/s) and `10gbaser` (10.3125 Gb/s) are the names for the
-next standards. On the Acorn the GTP reaches 6.6 Gb/s at most (5GBASE-R at best);
-the GW5 SerDes reaches 12.5 Gb/s, with one PLL per lane (mixed rates possible).
+`10gbaser` (10.3125 Gb/s) is the name for the next standard. On the Acorn the
+GTP reaches 6.6 Gb/s at most (5GBASE-R at best); the GW5 SerDes reaches 12.5
+Gb/s, with one PLL per lane (mixed rates possible).
 
 2500BASE-X on the Acorn (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`)
 uses the GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four
@@ -158,6 +158,32 @@ from the first. Tested on a Baseboard Mini against the Tang 2500BASE-X image ove
 DAC cables: timing met (WNS +0.26 ns), both links up, 0 CRC errors, UDP 1.18-1.19
 Gbit/s with 0 loss from the Acorn, TCP about 1.0 Gbit/s into the Acorn (host
 DMA/driver bound).
+
+5GBASE-R on the Acorn (`A7_5GBASER`, `litex_wr_nic/gateware/a7_5gbaser.py`)
+wraps LiteEth's `A7_GTP_5G_BASER`: 64b/66b PCS, 64-bit datapath at 161.13 MHz
+(the MAC's width, no converter). The MAC's preamble/CRC/padding stages run in
+sys (64-bit at 125 MHz, 8 Gb/s; at 161.13 MHz its CRC checker missed timing by
+1 ns), only its CDCs and packet FIFOs at the PHY clocks. The QPLL VCO (2.578125 GHz, 16.5 x 156.25 MHz)
+needs a 171.875 MHz reference, which the Ethernet fabric PLL makes from the
+200 MHz clock instead of 156.25 MHz (`eth_phy_status.eth_pll_locked`). Each PHY
+has one MMCM per direction (TXOUTCLK/RXOUTCLK at 322.27 MHz to the GTP's
+xxUSRCLK and xxUSRCLK2): with both SFP ports the second takes its TX clocks from
+the first, as at 2500BASE-X, to stay within the 12 clocks of the GTP's clock
+region. Only the first PHY resets the shared QPLL and the second follows its
+reset: `ethphy0_reset` resets both SFP ports, `ethphy1_reset` only SFP1. No
+link-down reset: the PCS restarts its RX side when it cannot reach block lock.
+Each PHY has loopback and PRBS31 CSRs (`ethphyN_control`, `ethphyN_status`,
+`ethphyN_rx_prbs_errors`). In near-end PMA loopback, TX and RX polarities that
+differ invert the data (block lock, but PRBS31 errors): the Standard's
+`sfp_polarity` CSR can set them equal; the Mini's are fixed (TX 0, RX 1), so check
+PRBS31 there over a DAC cable between SFP0 and SFP1.
+Media: passive DAC cables or multirate modules (10G SFP+ optics with a fixed-rate
+CDR do not pass 5.15625 Gb/s; the NIC has no SFP rate-select control). The PCIe
+Gen2 x1 link (about 3.2 Gb/s of payload, shared by both ports) bounds the host
+throughput. Status: built with Vivado 2023.2 (timing-driven place/route
+directives for 5GBASE-R), timing met with SFP0 (WNS +0.075 ns, sys) and with
+SFP0+SFP1 (WNS +0.338 ns, sys); the GTP's clock region (X0Y4) then uses all of
+its 12 clocks. Not tested on hardware yet.
 
 ### Acorn baseboards
 
@@ -183,7 +209,7 @@ The Standard support is written from the baseboard schematic (rev 0.95) and is
 not tested on hardware. To check on a Standard baseboard:
 
 - `acorn_liteeth_nic.py --baseboard standard`: PCIe enumeration (the PCIe GTP on
-  X0Y5), the SFP link at 1000BASE-X, then `--sfp-phy 2500basex`.
+  X0Y5), the SFP link at 1000BASE-X, then `--sfp-phy 2500basex` and `5gbaser`.
 - The SFP polarity: the baseboard swaps the SFP TX pair and the Acorn's polarity
   on that lane is not documented. The default is the Mini's (TX 0, RX 1); the
   `sfp_polarity` CSR (`tx`, `rx` fields) changes it without a rebuild.
@@ -209,8 +235,9 @@ clock frequencies over UARTBone; see the
 PCIe NIC on the SFP cages or the RJ45 port; see the
 [Tang guide](tang_mega_138k_pro.md#pcie-nic).
 Without a PCIe host, `acorn_liteeth_nic.py` reports the PCS links in
-`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default) over
-JTAGBone.
+`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default; link up
+is autonegotiation complete at 1000BASE-X/2500BASE-X, block lock without high
+BER at 5GBASE-R) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link

@@ -253,6 +253,8 @@ def test_2500basex_needs_both_sfp_ports_and_pcie(tmp_path):
         target.BaseSoC(eth_ports="rj45", sfp_phy="2500basex", with_pcie=True)
     with pytest.raises(ValueError, match="not supported"):
         target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="10gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
+    with pytest.raises(ValueError, match="5gbaser is not supported"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="5gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
 
 
 def test_eth_ports_are_checked():

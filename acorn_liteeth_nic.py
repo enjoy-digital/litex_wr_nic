@@ -36,6 +36,7 @@ from litepcie.software import generate_litepcie_software
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
 from litex_wr_nic.gateware.a7_2500basex import A7_2500BASEX32
+from litex_wr_nic.gateware.a7_5gbaser import A7_5GBASER
 from litex_wr_nic.acorn_baseboard import (ACORN_BASEBOARDS, ACORN_BASEBOARD_DEFAULT,
     ACORN_STANDARD_RJ45_ERROR, acorn_baseboard, acorn_platform, pcie_gtp_loc_commands)
 from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
@@ -45,7 +46,7 @@ from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
 # CRG ----------------------------------------------------------------------------------------------
 
 class CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, with_eth=False):
+    def __init__(self, platform, sys_clk_freq, with_eth=False, eth_refclk_freq=156.25e6):
         self.rst            = Signal()
         self.cd_sys         = ClockDomain()
         self.cd_refclk_pcie = ClockDomain()
@@ -70,11 +71,23 @@ class CRG(LiteXModule):
             self.eth_pll = eth_pll = S7PLL()
             self.comb += eth_pll.reset.eq(self.rst)
             eth_pll.register_clkin(clk200_se, 200e6)
-            eth_pll.create_clkout(self.cd_refclk_eth, 156.25e6, margin=0)
+            eth_pll.create_clkout(self.cd_refclk_eth, eth_refclk_freq, margin=0)
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
-ACORN_SFP_PHYS = {"1000basex": A7_1000BASEX, "2500basex": A7_2500BASEX32}
+ACORN_SFP_PHYS = {
+    "1000basex" : A7_1000BASEX,
+    "2500basex" : A7_2500BASEX32,
+    "5gbaser"   : A7_5GBASER,
+}
+
+# Ethernet QPLL reference (from the 200 MHz clock, fabric PLL) per line standard: 5GBASE-R's
+# 2.578125 GHz VCO is not an integer multiple of 156.25 MHz.
+ACORN_SFP_REFCLKS = {
+    "1000basex" : 156.25e6,
+    "2500basex" : 156.25e6,
+    "5gbaser"   : 171.875e6,
+}
 
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, pcie_device_id=None,
@@ -85,20 +98,21 @@ class BaseSoC(LiteXWRNICSoC):
         eth_ports = parse_eth_ports(bb["eth_ports"] if eth_ports is None else eth_ports,
             bb["eth_ports"], board=bb["name"])
         check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
-        ethphy_cls = ACORN_SFP_PHYS[sfp_phy]
+        ethphy_cls      = ACORN_SFP_PHYS[sfp_phy]
+        eth_refclk_freq = ACORN_SFP_REFCLKS[sfp_phy]
 
         # Platform ---------------------------------------------------------------------------------
         platform = acorn_platform(baseboard, variant="cle-215+")
 
         # Clocking ---------------------------------------------------------------------------------
 
-        self.crg = CRG(platform, sys_clk_freq, with_eth=True)
+        self.crg = CRG(platform, sys_clk_freq, with_eth=True, eth_refclk_freq=eth_refclk_freq)
 
         # Shared QPLL: one Ethernet PLL for all SFP cages (one line rate, --sfp-phy).
         self.qpll = SharedQPLL(platform,
             with_pcie           = True,
             with_eth            = True,
-            eth_refclk_freq     = 156.25e6,
+            eth_refclk_freq     = eth_refclk_freq,
             eth_refclk_from_pll = True,
             eth_linerate        = ethphy_cls.linerate,
         )
@@ -160,12 +174,17 @@ class BaseSoC(LiteXWRNICSoC):
                 sys_clk_freq = sys_clk_freq,
                 rx_polarity  = rx_polarity,
                 tx_polarity  = tx_polarity,
+            )
+            if sfp_phy == "5gbaser":
+                # No link-down reset: the PCS watchdog restarts the RX side (see A7_5GBASER).
+                phy_kwargs["refclk_freq"] = eth_refclk_freq
+            else:
                 # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a
                 # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
-                link_down_reset_time = 2.0,
-            )
-            # 2500BASE-X: TX clocks from the first SFP's PHY (clock region budget, see A7_2500BASEX32).
-            if n and sfp_phy == "2500basex":
+                phy_kwargs["link_down_reset_time"] = 2.0
+            # 2500BASE-X/5GBASE-R: TX clocks from the first SFP's PHY (clock region budget, see
+            # A7_2500BASEX32/A7_5GBASER).
+            if n and sfp_phy in ["2500basex", "5gbaser"]:
                 phy_kwargs["tx_clocking"] = self.ethphys[0]
             # Assigned to self.ethphyN directly: Migen names the PHY's signals after it.
             if n == 0:
@@ -174,10 +193,17 @@ class BaseSoC(LiteXWRNICSoC):
                 self.ethphy1 = ethphy_cls(**phy_kwargs)
             ethphy = getattr(self, f"ethphy{n}")
             if baseboard == "standard":
-                ethphy.gtp_params.update(
-                    i_TXPOLARITY = self.sfp_polarity.fields.tx,
-                    i_RXPOLARITY = self.sfp_polarity.fields.rx,
-                )
+                if hasattr(ethphy, "gtp_params"):
+                    ethphy.gtp_params.update(
+                        i_TXPOLARITY = self.sfp_polarity.fields.tx,
+                        i_RXPOLARITY = self.sfp_polarity.fields.rx,
+                    )
+                else:
+                    # 5GBASE-R: GTP polarity ports driven by the PMA's polarity signals.
+                    self.comb += [
+                        ethphy.pma.tx_polarity.eq(self.sfp_polarity.fields.tx),
+                        ethphy.pma.rx_polarity.eq(self.sfp_polarity.fields.rx),
+                    ]
             self.ethphys.append(ethphy)
             self.platform.add_period_constraint(ethphy.txoutclk, 1e9/ethphy.txoutclk_freq)
             self.platform.add_period_constraint(ethphy.rxoutclk, 1e9/ethphy.rxoutclk_freq)
@@ -199,8 +225,9 @@ class BaseSoC(LiteXWRNICSoC):
 
         # Link Status (JTAGBone-readable, for host-less bench checks) ------------------------------
 
+        link_up = "block lock, no high BER" if sfp_phy == "5gbaser" else "autonegotiation complete"
         self.eth_link_status = CSRStatus(fields=[
-            CSRField(port, description=f"{port.upper()} PCS link up (autonegotiation complete).")
+            CSRField(port, description=f"{port.upper()} PCS link up ({link_up}).")
             for port in eth_ports])
         self.specials += MultiReg(Cat(*[ethphy.link_up for ethphy in self.ethphys]),
             self.eth_link_status.status)
@@ -209,7 +236,8 @@ class BaseSoC(LiteXWRNICSoC):
         # PLL, the shared QPLL and each PHY's GTP init sequences completed (a link that stays down
         # with these low needs more than a PHY reset).
         fields = [
-            CSRField("eth_pll_locked", description="156.25 MHz Ethernet reference PLL locked."),
+            CSRField("eth_pll_locked",
+                description=f"{eth_refclk_freq/1e6:g} MHz Ethernet reference PLL locked."),
             CSRField("qpll_lock",      description="Shared QPLL (Ethernet channel) locked."),
         ]
         for n, port in enumerate(eth_ports):
@@ -239,7 +267,7 @@ def main():
     parser.add_argument("--pcie-device-id", default=None, type=lambda v: int(v, 16),
         help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
     parser.add_argument("--eth-rx-slots", default=16, type=int,
-        help="RX slots (2 KB each) per Ethernet port (default: 16; 4 dropped frames at ~650 Mb/s).")
+        help="RX slots (2 KB each) per Ethernet port (default: 16; 4 dropped frames at ~650 Mb/s, measured at 1000BASE-X).")
     parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
         help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     add_eth_port_arguments(parser,
@@ -260,7 +288,17 @@ def main():
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))
-    builder.build(run=args.build)
+    # 5GBASE-R: little margin on the MAC's 64-bit CRC paths (sys and the 161 MHz PHY clocks):
+    # timing-driven place/route directives (as spec_a7_wr_nic.py).
+    build_kwargs = {}
+    if args.sfp_phy == "5gbaser":
+        build_kwargs = dict(
+            vivado_place_directive               = "ExtraTimingOpt",
+            vivado_post_place_phys_opt_directive = "AggressiveExplore",
+            vivado_route_directive               = "Explore",
+            vivado_post_route_phys_opt_directive = "Explore",
+        )
+    builder.build(run=args.build, **build_kwargs)
 
     # Generate PCIe C Headers.
     # ------------------------

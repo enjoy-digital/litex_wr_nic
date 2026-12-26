@@ -117,17 +117,27 @@ def test_acorn_platforms_request_the_baseboard_pins():
     (dict(eth_ports="sfp1"),                              ["sfp1"],         "X0Y7", False, ["A7_1000BASEX"]),
     (dict(baseboard="standard"),                          ["sfp0"],         "X0Y5", True,  ["A7_1000BASEX"]),
     (dict(baseboard="standard", sfp_phy="2500basex"),     ["sfp0"],         "X0Y5", True,  ["A7_2500BASEX32"]),
+    (dict(sfp_phy="5gbaser"),                             ["sfp0", "sfp1"], "X0Y7", False, ["A7_5GBASER"]*2),
+    (dict(sfp_phy="5gbaser", eth_ports="sfp1"),           ["sfp1"],         "X0Y7", False, ["A7_5GBASER"]),
+    (dict(baseboard="standard", sfp_phy="5gbaser"),       ["sfp0"],         "X0Y5", True,  ["A7_5GBASER"]),
 ])
 def test_acorn_liteeth_nic_ports(kwargs, ports, loc, polarity_csr, phys):
     r = _run_fresh("acorn_liteeth_nic.py", f"""
 with contextlib.redirect_stdout(io.StringIO()):
     soc = target.BaseSoC(**{kwargs!r})
+def pol_csr(p):
+    # BASE-X: GTP RXPOLARITY parameter. 5GBASE-R: PMA polarity signal, driven by the CSR.
+    if hasattr(p, "gtp_params"):
+        return not isinstance(p.gtp_params["i_RXPOLARITY"], int)
+    csr = getattr(soc, "sfp_polarity", None)
+    return csr is not None and any(getattr(s, "l", None) is p.pma.rx_polarity and
+        getattr(s, "r", None) is csr.fields.rx for s in soc._fragment.comb)
 print(json.dumps(dict(
     ports    = [f.name for f in soc.eth_link_status.fields.fields],
     phys     = [type(p).__name__ for p in soc.ethphys],
     loc      = soc.platform.toolchain.pre_placement_commands[-1],
     polarity = hasattr(soc, "sfp_polarity"),
-    pol_csr  = [not isinstance(p.gtp_params["i_RXPOLARITY"], int) for p in soc.ethphys],
+    pol_csr  = [pol_csr(p) for p in soc.ethphys],
     tx_clk   = [p.cd_eth_tx.clk is soc.ethphys[0].cd_eth_tx.clk for p in soc.ethphys],
 )))
 """)
@@ -136,8 +146,8 @@ print(json.dumps(dict(
     assert r["polarity"] == polarity_csr
     # Standard: the polarity CSR drives the GTP's RXPOLARITY (Mini: a constant).
     assert r["pol_csr"] == [polarity_csr]*len(ports)
-    # 2500BASE-X: the SFP PHYs after the first take its TX clocks.
-    if "2500basex" in kwargs.values():
+    # 2500BASE-X/5GBASE-R: the SFP PHYs after the first take its TX clocks.
+    if kwargs.get("sfp_phy") in ["2500basex", "5gbaser"]:
         assert all(r["tx_clk"])
     elif len(ports) > 1:
         assert r["tx_clk"] == [True, False]
@@ -180,14 +190,16 @@ for ports in ("sfp0", "sfp1"):
     with contextlib.redirect_stdout(io.StringIO()):
         target.BaseSoC(eth_ports=ports)
 errors = []
-for kwargs in (dict(eth_ports="sfp0,sfp1"), dict(sfp_phy="2500basex"), dict(eth_ports="rj45")):
+for kwargs in (dict(eth_ports="sfp0,sfp1"), dict(sfp_phy="2500basex"), dict(eth_ports="rj45"),
+    dict(sfp_phy="5gbaser")):
     try:
         target.BaseSoC(**kwargs)
     except ValueError as e:
         errors.append(str(e))
 print(json.dumps(dict(errors=errors)))
 """)
-    assert len(r["errors"]) == 3
+    assert len(r["errors"]) == 4
     assert "one SFP port at a time" in r["errors"][0]
     assert "not supported on the SPEC-A7" in r["errors"][1]
     assert "rj45 is not an Ethernet port of the SPEC-A7" in r["errors"][2]
+    assert "5gbaser is not supported on the SPEC-A7" in r["errors"][3]

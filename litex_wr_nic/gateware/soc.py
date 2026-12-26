@@ -130,18 +130,29 @@ class LiteXWRNICSoC(SoCMini):
             eth_phy_cd  = "eth"
             if len(eth_phys) > 1:
                 eth_phy_cd = f"ethphy{n}_eth"
-            self.add_ethernet(
-                name       = ethmac_name,
-                phy        = eth_phy,
-                phy_cd     = eth_phy_cd,
-                data_width = 64,
-                ntxslots   = eth_ntxslots,
-                nrxslots   = eth_nrxslots,
-                with_timing_constraints = with_timing_constraints,
-            )
-            ethmac = self.get_module(ethmac_name)
-            del self.bus.slaves[f"{ethmac_name}_tx"] # Remove from SoC bus since directly connected to PCIe.
-            del self.bus.slaves[f"{ethmac_name}_rx"] # Remove from SoC bus since directly connected to PCIe.
+            if getattr(eth_phy, "mac_sys_datapath", False):
+                self.add_ethernet_sys_datapath(
+                    name       = ethmac_name,
+                    phy        = eth_phy,
+                    phy_cd     = eth_phy_cd,
+                    ntxslots   = eth_ntxslots,
+                    nrxslots   = eth_nrxslots,
+                    with_timing_constraints = with_timing_constraints,
+                )
+                ethmac = self.get_module(ethmac_name)
+            else:
+                self.add_ethernet(
+                    name       = ethmac_name,
+                    phy        = eth_phy,
+                    phy_cd     = eth_phy_cd,
+                    data_width = 64,
+                    ntxslots   = eth_ntxslots,
+                    nrxslots   = eth_nrxslots,
+                    with_timing_constraints = with_timing_constraints,
+                )
+                ethmac = self.get_module(ethmac_name)
+                del self.bus.slaves[f"{ethmac_name}_tx"] # Remove from SoC bus since directly connected to PCIe.
+                del self.bus.slaves[f"{ethmac_name}_rx"] # Remove from SoC bus since directly connected to PCIe.
 
             # RX Datapath: Ethernet (RX) -> PCIe -> Host.
             # -------------------------------------------
@@ -193,6 +204,41 @@ class LiteXWRNICSoC(SoCMini):
                 self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.writer.pcie_irq),
                 self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.reader.pcie_irq),
             ]
+
+    # Add Ethernet MAC (sys datapath) -------------------------------------------------------------
+
+    def add_ethernet_sys_datapath(self, name, phy, phy_cd, ntxslots, nrxslots,
+        with_timing_constraints = True):
+        """64-bit Wishbone MAC with its preamble/CRC/padding stages in sys, for PHYs whose clock is
+        too fast for them (mac_sys_datapath): only the CDCs and the packet FIFOs run at the PHY clocks.
+        LiteX's add_ethernet only does that at 32-bit. Its SRAM is only reached by the PCIe DMAs: no
+        SoC bus slaves."""
+        from liteeth.mac import LiteEthMAC
+        self.check_if_exists(name)
+        ethmac = LiteEthMAC(
+            phy               = phy,
+            dw                = 64,
+            interface         = "wishbone",
+            endianness        = self.cpu.endianness,
+            nrxslots          = nrxslots,
+            ntxslots          = ntxslots,
+            with_sys_datapath = True,
+        )
+        # The CDCs and packet FIFOs are still in the PHY's eth_tx/eth_rx domains.
+        ethmac = ClockDomainsRenamer({
+            "eth_tx": phy_cd + "_tx",
+            "eth_rx": phy_cd + "_rx"})(ethmac)
+        self.add_module(name=name, module=ethmac)
+        self.bus.add_region(name, SoCRegion(
+            origin = self.mem_map.get(name, None),
+            size   = (ethmac.rx_slots.constant + ethmac.tx_slots.constant)*ethmac.slot_size.constant,
+            linker = True,
+            cached = False,
+        ))
+        if self.irq.enabled:
+            self.irq.add(name, use_loc_if_exists=True)
+        if with_timing_constraints:
+            self.add_ethernet_timing_constraints(phy)
 
     # Add PCIe PTM ---------------------------------------------------------------------------------
 

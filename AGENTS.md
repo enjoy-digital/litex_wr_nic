@@ -12,7 +12,7 @@ PPS/10MHz outputs, a 1G LiteEth NIC with Linux driver, and PCIe PTM to share the
 ## Verify a change
 
 ```sh
-python3 -m pytest -v test                                           # tests (no CI workflow; 260 tests)
+python3 -m pytest -v test                                           # tests (no CI workflow; 379 tests)
 python3 spec_a7_wr_nic.py --help                                    # target options
 python3 spec_a7_wr_nic.py --build                                   # gateware build (vendor toolchain)
 ```
