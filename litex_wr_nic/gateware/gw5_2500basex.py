@@ -8,15 +8,9 @@
 
 The SerDes runs at 3.125 Gb/s in raw 20-bit mode with its 1:2 gearbox, so the fabric sees four
 10-bit code-groups per 78.125 MHz cycle (code-group n in bits [10n, 10n + 10) of the quad's data
-buses, first in time at n = 0). 8b/10b coding is done in fabric, and LiteEth's 32-bit PCS
-(PCS(dw=32)) handles ordered sets and autonegotiation. A 10-bit symbol rate PCS would need 312.5
-MHz, beyond the GW5 fabric.
-
-The SerDes word aligner only aligns code-groups to 10-bit boundaries: the code-group position in
-the 4-code-group word is arbitrary. LiteEth's 32-bit PCS needs configuration ordered sets
-(K28.5 D21.5/D2.2 + config register) at byte 0, so the RX path rotates the word: on a /C/ ordered
-set it moves the K28.5 to byte 0, and on an idle whose K28.5 lands at an odd byte it moves it to
-byte 0 too (ordered sets start at even code-groups).
+buses, first in time at n = 0). The fabric side is basex32.BaseX32Datapath: 8b/10b in fabric, the
+code-group aligner (the SerDes word aligner only aligns to 10-bit boundaries) and LiteEth's 32-bit
+PCS. A 10-bit symbol rate PCS would need 312.5 MHz, beyond the GW5 fabric.
 
 The quad's lane (GW5SerDes2500) carries no configuration: it goes in the PCIe SerDes wrapper
 (gw5_pcie_serdes.GW5APCIEPHYQ1.add_q1_lane), which takes one configuration for all quads (see
@@ -29,14 +23,11 @@ from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.gen import *
 
-from litex.soc.interconnect import stream
 from litex.soc.interconnect.csr import CSRStorage, CSRStatus, CSRField
-from litex.soc.cores.code_8b10b import Encoder, Decoder, K, D
-
-from liteeth.common import eth_phy_description
-from liteeth.phy.serial.basex.pcs import PCS
 from liteeth.phy.serial.gw5_serdes import gw5_check_lane, gw5_gtr12_quad_params
 from liteeth.phy.serial.basex.wrappers.a7_gtp import LinkDownReset
+
+from litex_wr_nic.gateware.basex32 import BaseX32Datapath
 
 # GW5 Raw 40-bit SerDes ----------------------------------------------------------------------------
 
@@ -88,53 +79,6 @@ class GW5SerDes2500(LiteXModule):
         })
         self.specials += Instance("GTR12_QUAD", **serdes_params)
 
-# Code-Group Word Aligner --------------------------------------------------------------------------
-
-class CodeGroupAligner(LiteXModule):
-    """Rotates 4-code-group words so ordered sets start at byte 0 (see the module description).
-
-    Inputs/outputs: d (4 x 8 bits), k (4 bits), err (4 bits), one word per cycle; one cycle of
-    latency. `shift` is the current rotation (code-groups taken from the previous word).
-    """
-    def __init__(self):
-        self.d     = Signal(32)
-        self.k     = Signal(4)
-        self.err   = Signal(4)
-        self.d_o   = Signal(32)
-        self.k_o   = Signal(4)
-        self.err_o = Signal(4)
-        self.shift = Signal(2)
-
-        # # #
-
-        # Window: previous word (code-groups 0-3), then the current one (4-7).
-        prev_d   = Signal(32)
-        prev_k   = Signal(4)
-        prev_err = Signal(4)
-        self.sync += [prev_d.eq(self.d), prev_k.eq(self.k), prev_err.eq(self.err)]
-        win_d   = [prev_d[8*i:8*(i + 1)] for i in range(4)] + [self.d[8*i:8*(i + 1)] for i in range(4)]
-        win_k   = [prev_k[i] for i in range(4)] + [self.k[i] for i in range(4)]
-        win_err = [prev_err[i] for i in range(4)] + [self.err[i] for i in range(4)]
-
-        # Output: window code-groups shift..shift+3.
-        cases = {}
-        for s in range(4):
-            cases[s] = [
-                self.d_o.eq(Cat(*win_d[s:s + 4])),
-                self.k_o.eq(Cat(*win_k[s:s + 4])),
-                self.err_o.eq(Cat(*win_err[s:s + 4])),
-            ]
-        self.sync += Case(self.shift, cases)
-
-        # Rotation: K28.5 of a /C/ ordered set to byte 0; K28.5 of an idle at an odd byte to byte 0.
-        for p in range(4):
-            comma = win_k[p] & (win_d[p] == K(28, 5)) & ~win_k[p + 1]
-            cfg   = comma & ((win_d[p + 1] == D(21, 5)) | (win_d[p + 1] == D( 2, 2)))
-            idle  = comma & ((win_d[p + 1] == D( 5, 6)) | (win_d[p + 1] == D(16, 2)))
-            odd   = Signal()
-            self.comb += odd.eq((p - self.shift)[0])
-            self.sync += If((cfg & (self.shift != p)) | (idle & odd), self.shift.eq(p))
-
 # GW5 2500BASE-X PHY -------------------------------------------------------------------------------
 
 class GW5_2500BASEX(LiteXModule):
@@ -153,11 +97,14 @@ class GW5_2500BASEX(LiteXModule):
         self.cd_eth_tx = ClockDomain()
         self.cd_eth_rx = ClockDomain()
 
-        # PCS --------------------------------------------------------------------------------------
-        pcs_kwargs = {} if pcs_kwargs is None else dict(pcs_kwargs)
-        pcs_kwargs.setdefault("eth_tx_clk_freq", self.tx_clk_freq)
-        self.pcs = pcs = PCS(dw=32, **pcs_kwargs)
+        # Datapath (PCS, 8b/10b, code-group alignment) ---------------------------------------------
+        self.datapath = datapath = BaseX32Datapath(pcs_kwargs, eth_tx_clk_freq=self.tx_clk_freq)
+        self.pcs     = pcs = datapath.pcs
+        self.sink    = datapath.sink
+        self.source  = datapath.source
         self.link_up = pcs.link_up
+        self.aligner = datapath.aligner
+        self.rx_gaps = datapath.rx_gaps
 
         # Link Down Reset: as GW5_1000BASEX (comma alignment can stay lost after a partner reset).
         self.link_down_reset = None
@@ -166,50 +113,6 @@ class GW5_2500BASEX(LiteXModule):
             self.link_down_reset = LinkDownReset(pcs.link_up, sys_clk_freq, timeout=link_down_reset_time)
 
         # # #
-
-        # MAC Interface ----------------------------------------------------------------------------
-        self.tx_buffer = tx_buffer = ClockDomainsRenamer("eth_tx")(
-            stream.Buffer(eth_phy_description(self.dw), pipe_ready=True))
-        self.rx_buffer = rx_buffer = ClockDomainsRenamer("eth_rx")(
-            stream.Buffer(eth_phy_description(self.dw), pipe_ready=True))
-        self.sink   = tx_buffer.sink
-        self.source = rx_buffer.source
-        self.comb += [
-            tx_buffer.source.connect(pcs.sink),
-            pcs.source.connect(rx_buffer.sink),
-        ]
-
-        # TX: 8b/10b (running disparity across the four code-groups) ------------------------------
-        self.encoder = encoder = ClockDomainsRenamer("eth_tx")(Encoder(nwords=4, lsb_first=True))
-        tx_data = Signal(40)
-        for i in range(4):
-            self.comb += [
-                encoder.k[i].eq(pcs.tx.char_is_k[i]),
-                encoder.d[i].eq(pcs.tx.data[8*i:8*(i + 1)]),
-            ]
-        self.sync.eth_tx += tx_data.eq(Cat(*encoder.output))
-
-        # RX: 8b/10b decoding, code-group rotation ------------------------------------------------
-        rx_data  = Signal(88)
-        rx_valid = Signal()
-        self.rx_gaps = rx_gaps = Signal(32) # Cycles without RX data (the PCS needs a continuous stream).
-        self.sync.eth_rx += If(~rx_valid, rx_gaps.eq(rx_gaps + 1))
-        decoders = [ClockDomainsRenamer("eth_rx")(Decoder(lsb_first=True)) for _ in range(4)]
-        self.submodules += decoders
-        self.aligner = aligner = ClockDomainsRenamer("eth_rx")(CodeGroupAligner())
-        for i, decoder in enumerate(decoders):
-            self.comb += [
-                decoder.input.eq(rx_data[10*i:10*(i + 1)]),
-                aligner.d[8*i:8*(i + 1)].eq(decoder.d),
-                aligner.k[i].eq(decoder.k),
-                aligner.err[i].eq(decoder.invalid),
-            ]
-        self.comb += [
-            pcs.rx.data.eq(aligner.d_o),
-            pcs.rx.char_is_k.eq(aligner.k_o),
-            pcs.rx.table_err.eq(aligner.err_o),
-            pcs.rx.disparity_err.eq(0),
-        ]
 
         # Clocking / Reset -------------------------------------------------------------------------
         reset = self.reset | ResetSignal("sys")
@@ -224,9 +127,9 @@ class GW5_2500BASEX(LiteXModule):
             rx_clk = self.cd_eth_rx.clk)
         self.comb += [
             serdes.reset.eq(reset),
-            serdes.tx_data.eq(tx_data),
-            rx_data.eq(serdes.rx_data),
-            rx_valid.eq(serdes.rx_valid),
+            serdes.tx_data.eq(datapath.tx_data),
+            datapath.rx_data.eq(serdes.rx_data[:40]),
+            datapath.rx_valid.eq(serdes.rx_valid),
             self.pll_lock.eq(serdes.pll_lock),
             self.cdr_lock.eq(serdes.cdr_lock),
             self.aligned.eq(serdes.aligned),
