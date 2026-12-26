@@ -143,17 +143,20 @@ class GW5APCIEPHYQ1(GW5APCIEPHY):
         self.q1_lanes = []
 
     def add_q1_lane(self, lane, serdes):
-        """Connect a LiteEth GW5SerDes (without its own quad) to Q1 lane `lane` of the wrapper."""
+        """Connect a LiteEth GW5SerDes (or alike, without its own quad) to Q1 lane `lane` of the wrapper."""
         assert lane in (0, 1) and lane not in self.q1_lanes
         self.q1_lanes.append(lane)
         p = f"Customized_PHY_Top_q1_ln{lane}_"
+        tx_data = serdes.tx_data # The wrapper's port is 80-bit.
+        if len(tx_data) < 80:
+            tx_data = Cat(tx_data, Constant(0, 80 - len(tx_data)))
         self.ip_params.update({
             f"i_{p}pma_rstn_i"        : ~serdes.reset,
             f"i_{p}pcs_rx_rst_i"      : serdes.reset,
             f"i_{p}pcs_tx_rst_i"      : serdes.reset,
             f"i_{p}tx_clk_i"          : serdes.tx_clk,
             f"i_{p}rx_clk_i"          : serdes.rx_clk,
-            f"i_{p}tx_data_i"         : Cat(serdes.tx_data, Constant(0, 80 - len(serdes.tx_data))),
+            f"i_{p}tx_data_i"         : tx_data,
             f"i_{p}tx_fifo_wren_i"    : 1,
             f"i_{p}rx_fifo_rden_i"    : ~serdes.rx_empty,
             f"o_{p}tx_pcs_clkout_o"   : serdes.tx_clk,

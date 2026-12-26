@@ -141,12 +141,16 @@ identification or a calibration database match.
 | --- | --- | --- |
 | `acorn_liteeth_nic.py` (Baseboard Mini) | `sfp0`, `sfp1` (`sfp0,sfp1`) | `1000basex`, `2500basex`, `5gbaser` |
 | `acorn_liteeth_nic.py --baseboard standard` | `sfp0` (`sfp0`) | `1000basex`, `2500basex`, `5gbaser` |
-| `tang_mega_138k_pro_liteeth_nic.py` | `sfp0`, `sfp1`, `rj45`; SFP cages first, several with `--with-pcie` (`sfp0`) | `1000basex`, `2500basex` (both cages, PCIe) |
+| `tang_mega_138k_pro_liteeth_nic.py` | `sfp0`, `sfp1`, `rj45`; SFP cages first, several with `--with-pcie` (`sfp0`) | `1000basex`; both cages with PCIe: `2500basex`, `5gbaser`, `10gbaser` |
 | `spec_a7_liteeth_nic.py` | `sfp0` or `sfp1`, one at a time (`sfp0`) | `1000basex` |
 
-`10gbaser` (10.3125 Gb/s) is the name for the next standard. On the Acorn the
-GTP reaches 6.6 Gb/s at most (5GBASE-R at best); the GW5 SerDes reaches 12.5
-Gb/s, with one PLL per lane (mixed rates possible).
+`10gbaser` (10.3125 Gb/s) is only for the Tang: the Acorn's GTP reaches 6.6 Gb/s at
+most (5GBASE-R at best), the GW5 SerDes 12.5 Gb/s, with one PLL per lane (mixed
+rates possible). On the Tang, `5gbaser` and `10gbaser` use the dock's 125 MHz
+reference (MS5351 PLL1). `10gbaser` works on both cages next to PCIe (Gowin
+1.9.12.02 SP2); `5gbaser` does not meet timing, so the target only
+builds it with `--allow-timing-violations`. See the
+[Tang guide](tang_mega_138k_pro.md#10gbase-r).
 
 2500BASE-X on the Acorn (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`)
 uses the GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four

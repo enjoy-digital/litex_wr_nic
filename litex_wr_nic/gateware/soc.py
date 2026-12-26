@@ -172,7 +172,9 @@ class LiteXWRNICSoC(SoCMini):
         """64-bit MAC with its SRAMs only reached by the PCIe DMAs: no SoC bus slaves.
 
         For the PHYs whose clock is too fast for them (mac_sys_datapath), the preamble/CRC/padding
-        stages are in sys: only the CDCs and the packet FIFOs run at the PHY clocks."""
+        stages are in sys: only the CDCs and the packet FIFOs run at the PHY clocks. A PHY faster than
+        sys can ask for a deeper RX CDC (mac_rx_cdc_depth words, in block RAM) to absorb its bursts,
+        and for more pipelining (mac_pipelining) to close timing."""
         self.check_if_exists(name)
         ethmac = LiteEthPCIeMAC(
             phy               = phy,
@@ -182,10 +184,18 @@ class LiteXWRNICSoC(SoCMini):
             with_rx_header    = with_rx_header,
             with_events       = with_events,
             sys_clk_freq      = self.sys_clk_freq,
+            rx_cdc_depth      = getattr(phy, "mac_rx_cdc_depth", 32),
         )
-        ethmac = ClockDomainsRenamer({
-            "eth_tx": phy_cd + "_tx",
-            "eth_rx": phy_cd + "_rx"})(ethmac)
+        # The CDCs and packet FIFOs are still in the PHY's eth_tx/eth_rx domains.
+        cds = {"eth_tx": phy_cd + "_tx", "eth_rx": phy_cd + "_rx"}
+        if getattr(phy, "mac_pipelining", False):
+            from litex_wr_nic.gateware.mac_pipelining import (add_mac_pipelining,
+                add_resynchronized_domain)
+            add_mac_pipelining(ethmac.core)
+            for cd in cds:
+                add_resynchronized_domain(self, f"{name}_{cd}", getattr(phy, f"cd_{cd}"))
+                cds[cd] = f"{name}_{cd}"
+        ethmac = ClockDomainsRenamer(cds)(ethmac)
         self.add_module(name=name, module=ethmac)
         self.bus.add_region(name, SoCRegion(
             origin = self.mem_map.get(name, None),

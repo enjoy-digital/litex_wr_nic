@@ -234,7 +234,7 @@ print(json.dumps(dict(
     assert r["phys"] == ["GW5_2500BASEX"]*2 and r["dw"] == [32, 32]
     assert r["q1"] == [0, 1] and r["tx_data"] == [80, 80]
     tcl = r["tcl"]
-    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_1000basex.csr"]
+    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_2500basex.csr"]
     content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
     # Both lanes' PLLs at 3.125 Gb/s (as generated from serdes_2500_toml()), then PCIe Q0.
     assert "0x90a00c,0x107D0208" in content and "0x90a20c,0x107D0208" in content
@@ -242,19 +242,115 @@ print(json.dumps(dict(
     assert "0x9003a6" not in content
 
 
-def test_2500basex_needs_both_sfp_ports_and_pcie(tmp_path):
+@pytest.mark.parametrize("sfp_phy,phy,cpll,name", [
+    ("10gbaser", "GW5_10GBASER", "0x10A50408", "10GBASE-R"),
+    ("5gbaser",  "GW5_5GBASER",  "0x10A50808", "5GBASE-R"),
+])
+def test_pcie_nic_on_both_sfp_ports_at_baser(tmp_path, sfp_phy, phy, cpll, name):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy={sfp_phy!r}, with_pcie=True,
+    pcie_serdes_csr={str(csr)!r}, with_spi_flash=True, eth_rx_slots=8)
+params = soc.pcie_phy.ip_params
+names  = ("ethmac0", "ethmac1", "pcie_dma0", "pcie_dma1", "sfp0_link_up_events", "sfp1_tx_clk_freq",
+    "sfp1_rx_clk_freq", "spiflash_mmap", "reload")
+print(json.dumps(dict(
+    tcl     = soc.platform.toolchain.additional_tcl_commands,
+    modules = [n for n in names if not hasattr(soc, n)],
+    phys    = [type(p).__name__ for p in soc.ethphys],
+    q1      = soc.pcie_phy.q1_lanes,
+    tx_data = [len(params[f"i_Customized_PHY_Top_q1_ln{{n}}_tx_data_i"]) for n in (0, 1)],
+    clks    = [params[f"o_Customized_PHY_Top_q1_ln{{n}}_tx_pcs_clkout_o"] is soc.ethphys[n].cd_eth_tx.clk
+        for n in (0, 1)],
+    quads   = sum(1 for p in soc.ethphys for s in p.pma._fragment.specials if getattr(s, "of", None) == "GTR12_QUAD"),
+    csrs    = [hasattr(p, "_serdes_status") and hasattr(p, "_link_resets") for p in soc.ethphys],
+    ident   = soc.identifier.mem.init,
+    slots   = [soc.ethmac1.rx_slots.constant, soc.ethmac1.tx_slots.constant],
+    place   = soc.platform.toolchain.options["place_option"],
+)))
+""")
+    assert r["modules"] == [] and r["phys"] == [phy]*2 and r["csrs"] == [True, True]
+    assert r["slots"] == [8, 4] and r["place"] == 3
+    # Both lanes in the PCIe SerDes wrapper, on their full 80-bit ports.
+    assert r["q1"] == [0, 1] and r["quads"] == 0
+    assert r["tx_data"] == [80, 80] and r["clks"] == [True, True]
+    assert name in "".join(map(chr, r["ident"]))
+    tcl = r["tcl"]
+    assert [c for c in tcl if c.startswith("set_csr")] == [f"set_csr gw5_pcie_{sfp_phy}.csr"]
+    assert sum(c.startswith("puts -nonewline $serdes_csr") for c in tcl) == 1
+    content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
+    # Both lanes' PLLs, Q1 REFCLK0 (125 MHz), then PCIe Q0.
+    assert f"0x90a00c,{cpll}" in content and f"0x90a20c,{cpll}" in content
+    assert "0x908760,0x00015010" in content
+    assert content.index("0x90a20c") < content.index("0x808760,0x0041C010")
+    assert "0x9003a6" not in content and "0x808708" not in content
+
+
+@pytest.mark.parametrize("sfp_phy", ["10gbaser", "5gbaser"])
+def test_combined_baser_configuration_gives_pcie_the_writes_of_2500basex(sfp_phy):
+    """PCIe access (and the flash update over it) must not depend on the SFP line standard."""
+    from litex_wr_nic.gateware.gw5_q1_10g_config import serdes_baser_csr
+    linerate = target.TANG_SFP_PHYS[sfp_phy][0].linerate
+    pcie = ("upar_write_driver(0x808760,0x0041C010)\n"
+            "upar_write_driver(0x90882c,0x01000300)\n"
+            "upar_write_driver(0xb000cc,0x02000000)\n")
+    def outside_q1(lane_csr):
+        writes = target._upar_write.findall(target.combine_serdes_csr(pcie, lane_csr))
+        return [(a, v) for a, v in writes if int(a, 16) >> 20 != 0x9]
+    assert outside_q1(serdes_baser_csr(linerate)) == outside_q1(target.serdes_2500_csr)
+
+
+@pytest.mark.parametrize("sfp_phy", ["2500basex", "5gbaser", "10gbaser"])
+def test_multi_gigabit_needs_both_sfp_ports_and_pcie(tmp_path, sfp_phy):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
-    with pytest.raises(ValueError, match="sfp-phy 2500basex"):
-        target.BaseSoC(eth_ports="sfp0", sfp_phy="2500basex", with_pcie=True, pcie_serdes_csr=str(csr))
+    for eth_ports in ("sfp0", "sfp1", "sfp0,rj45"):
+        with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+            target.BaseSoC(eth_ports=eth_ports, sfp_phy=sfp_phy, with_pcie=True, pcie_serdes_csr=str(csr))
+    with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+        target.BaseSoC(eth_ports="sfp0", sfp_phy=sfp_phy)
     with pytest.raises(ValueError, match="several Ethernet ports"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex")
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy)
     with pytest.raises(ValueError, match="no SFP port"):
-        target.BaseSoC(eth_ports="rj45", sfp_phy="2500basex", with_pcie=True)
-    with pytest.raises(ValueError, match="not supported"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="10gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
-    with pytest.raises(ValueError, match="5gbaser is not supported"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="5gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
+        target.BaseSoC(eth_ports="rj45", sfp_phy=sfp_phy, with_pcie=True)
+    with pytest.raises(ValueError, match="pcie-serdes-csr"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy, with_pcie=True)
+
+
+def _timing_report(output_dir, setup, hold):
+    pnr = output_dir / "gateware" / "impl" / "pnr"
+    pnr.mkdir(parents=True)
+    (pnr / "project_tr_content.html").write_text("".join(f"""<tr>
+<td class="label">Numbers of {name} Violated Endpoints</td>
+<td>{n}</td>
+</tr>
+""" for name, n in (("Setup", setup), ("Hold", hold)) if n is not None))
+
+
+@pytest.mark.parametrize("setup,hold,error", [
+    (0,  0,    None),
+    (48, 0,    "48 setup and 0 hold"),
+    (0,  3,    "0 setup and 3 hold"),
+    (0,  None, "No setup/hold summary"),
+])
+def test_timing_check(tmp_path, setup, hold, error):
+    _timing_report(tmp_path, setup, hold)
+    if error is None:
+        target.check_timing(tmp_path)
+    else:
+        with pytest.raises(ValueError, match=error):
+            target.check_timing(tmp_path)
+
+
+def test_5gbaser_build_needs_an_explicit_override(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    r = subprocess.run([sys.executable, ROOT / "tang_mega_138k_pro_liteeth_nic.py", "--build", "--with-pcie",
+        "--eth-ports=sfp0,sfp1", "--sfp-phy=5gbaser", f"--pcie-serdes-csr={csr}", "--skip-software-headers",
+        f"--output-dir={tmp_path / 'build'}"], cwd=ROOT, capture_output=True, text=True)
+    assert r.returncode == 2 and "5gbaser does not meet timing yet" in r.stderr
+    assert not (tmp_path / "build").exists()
 
 
 def test_eth_ports_are_checked():

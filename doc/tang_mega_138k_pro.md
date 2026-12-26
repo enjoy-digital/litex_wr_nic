@@ -165,7 +165,8 @@ core datapath, MSI) carries LiteEth MACs to the host, through the NIC driver in
 `litex_wr_nic/software/kernel`, as on the Acorn. `--eth-ports` lists the
 connectors, one NIC interface each in this order: `sfp0` and/or `sfp1` (see
 below), then `rj45` (RGMII PHY, 25 MHz reference from the FPGA on `ephy_clk`).
-`--sfp-phy` sets the SFP line standard (`1000basex` by default, or `2500basex`).
+`--sfp-phy` sets the SFP line standard (`1000basex` by default, `2500basex`,
+`5gbaser` or `10gbaser`).
 It has no White Rabbit and no PTM (the Gowin IP has none). UARTBone stays on the
 debugger UART for host-less checks; LED 0 shows the PCIe link.
 
@@ -194,7 +195,12 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   `--skip-software-headers`.
 - Timing at the default 75 MHz system clock is placement-dependent with
   Gowin 1.9.12: try `place_option` 0-4 (and `route_option`) in `run.tcl` when a
-  build misses it.
+  build misses it. `--build` fails when the timing report has setup or hold
+  violations (Gowin itself does not); `--allow-timing-violations` skips the check.
+  Do not flash such an image: it can lose PCIe and UARTBone, and in a slot nothing
+  else can rewrite the flash (JTAG only works with the host powered off).
+- `--eth-rx-slots` sets the receive slots per port (default 4). Frames received
+  while all slots are full are dropped and counted in `ethmacN_sram_writer_errors`.
 
 Tested in a PC x16 slot (Linux 6.8, 5 GT/s x4 after retraining the root port):
 on the RJ45 port, with the PHY in loopback, 375000 frames compared byte for byte
@@ -264,9 +270,91 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
     DMA/driver path to the host (the three 1G ports together also reached
     1.32 Gbit/s), not the links.
 
+- `--sfp-phy 10gbaser` (with `--eth-ports sfp0,sfp1`) runs both cages at
+  10GBASE-R, `5gbaser` at 5GBASE-R: see "10GBASE-R" below.
+
 Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
 0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed
 frame tails, fixed by litex_wr_nic #127).
+
+### 10GBASE-R
+
+`--sfp-phy 10gbaser` (with `--with-pcie --eth-ports sfp0,sfp1`, `rj45` optional)
+uses LiteEth's `GW5_10G_BASER` on both Q1 lanes next to PCIe
+(`litex_wr_nic/gateware/gw5_10gbaser.py`): 64b/66b PCS and gearboxes in fabric,
+64 bits per clock at 161.13 MHz. `5gbaser` is the same datapath at half the rate
+(80.57 MHz). **Status: 10GBASE-R works on hardware on both cages next to PCIe (see
+"Tested" below); 5GBASE-R does not meet timing yet.**
+
+```sh
+python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --sfp-phy 10gbaser \
+    --with-spi-flash --pcie-serdes-csr <x4.csr> --skip-software-headers --output-dir build/tang-nic-10g
+```
+
+- Toolchain: Gowin 1.9.12.02 SP2 (the version of the images tested on this board) or
+  1.9.12.04 (the one LiteEth documents for its 10GBASE-R PHY). Both give the same
+  timing and the same SerDes writes in the bitstream. The target sets `place_option 3`,
+  1.9.12.04's default but not 1.9.12.02's.
+- Timing: 10GBASE-R with both cages meets all clocks, but with little margin (0.002 ns
+  worst slack, on sys; 0.009 ns on a transmit clock). The LiteEth stages that missed
+  161.13 MHz are replaced or registered by `baser_pipelining.py` and
+  `mac_pipelining.py`. Gowin's placement changes a lot with small changes of the
+  netlist: with `--eth-rx-slots` 8 or 16 all three builds missed timing (at best sys
+  68.5 MHz and PCIe 109.0 MHz for 125 MHz). 5GBASE-R, almost the same netlist as
+  10GBASE-R, also missed the sys and PCIe clocks in every build (best: 67.2 MHz and
+  108.8 MHz), so the target refuses to build it without `--allow-timing-violations`.
+- Reference clock: 125 MHz on Q1 REFCLK0, from the dock's **second** MS5351 (PLL1),
+  not the 100 MHz REFCLK1 of the other line standards (PLL0): the lane PLL cannot
+  make 10.3125 or 5.15625 Gb/s from 100 MHz. PLL1 may have no saved configuration: on
+  one bench dock the lanes then ran from an undefined reference (`sfpN_tx_clk_freq_value`
+  at 128.7 MHz), with block lock but the link going up and down. In the design,
+  `sfpN_tx_clk_freq_value` is the reference x 165/128: 161132812 Hz at 10GBASE-R (half
+  at 5GBASE-R) for 125 MHz. Check it before anything else.
+- To set 125 MHz, on the debugger's console (dock UART: Ctrl+X, Ctrl+C, Enter), program
+  both PLLs of the chip, as the outputs are clocked by PLL B (see "PLL A or PLL B"; with
+  P0 alone, as in Sipeed's guide, the reference was wrong):
+
+  ```
+  pll_switch 1
+  pll P0:30 P1:30 D0@P1:6 D1@P1:6 O0@D0:0,0 O1@D0:0,1
+  pll_switch 0
+  choose uart
+  ```
+
+  `choose uart` gives the UART back to the FPGA (UARTBone does not answer before). The
+  setting is lost at the next power cycle of the dock, unless saved with `pll_clk -s`
+  while PLL1 is selected (not tested). `pll_init` programs both chips again from their
+  saved configuration, whatever its arguments.
+- SerDes configuration: `gw5_q1_10g_config.py`, from Gowin's generator with both
+  lanes enabled, with the CDR VCO bias of Gowin's 10G IP (LiteEth found that the
+  generated one does not lock) and without its one new write to Q0 (the PCIe
+  quad). PCIe so gets the same register writes as in the 1000BASE-X and
+  2500BASE-X images; tests check it. The 5GBASE-R CDR bias is the generator's.
+- The MAC's 64-bit preamble/CRC/padding stages run in sys, only the packet FIFOs
+  and CDCs at 161.13 MHz. At 75 MHz, sys carries 4.8 Gb/s per direction and port,
+  so a port cannot sustain more. TX frames are stored whole before they leave at
+  line rate.
+- Received frames can be lost in two places, always whole. A 16 KB buffer per port
+  absorbs the difference between the line and sys rates (about 10 full-size frames of a
+  line rate burst); its losses are in `ethmacN_rx_datapath_drops`. Behind it, the NIC
+  has only 4 receive slots per port and does not stall the MAC: when the host does not
+  empty them in time, the losses are in `ethmacN_sram_writer_errors`. Read both, and
+  `ethmacN_rx_datapath_crc_errors` for the link itself.
+- CSRs: `ethphyN_status` (`block_lock`, `high_ber`, `link_up`), `ethphyN_serdes_status`
+  (`pll_lock`, `cdr_lock`), `ethphyN_link_resets` (PHY resets after 2 s without a
+  link), `sfpN_link_up_events`/`sfpN_link_down_events`. LEDs 1/2 = SFP0/SFP1 link.
+  `link_up` also falls when the recovered clock stops, if the CDR lock goes with it
+  (`sfpN_rx_clk_freq_value` shows whether that clock runs).
+- Tested (SFP0 to SFP1 with a DAC, PCIe Gen2 x4, i7-12700K, one driver interrupt vector):
+  both links up at 10.3125 Gb/s, 10000 flood pings without loss, TCP 1.09/1.13 Gb/s
+  (1.29 Gb/s with `gro_flush_timeout` 10000 and `napi_defer_hard_irqs` 1), UDP 1.0 Gb/s
+  with less than 0.01 % loss, 180 s of bidirectional TCP at 820 Mb/s each way. The 4
+  receive slots dropped 0.1 % of the frames (`sram_writer_errors`). SFP1 received about 6
+  frames with a CRC error per million, SFP0 none: its receiver is not tuned yet. Not
+  tested: another 10G peer, unplugging the cable, a warm board.
+- Media: SFP+ DAC cables or 10G SFP+ modules (5GBASE-R: DAC cables or CDR-less
+  modules).
+- The CSR map differs from the other images: regenerate the driver's headers.
 
 ### Updating in a slot
 
