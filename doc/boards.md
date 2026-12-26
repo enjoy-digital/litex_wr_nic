@@ -5,13 +5,13 @@ clock crossings. Board clock actuators and physical connections differ:
 
 | Target | FPGA / PHY | WR clock control | Console / WR SFP |
 | --- | --- | --- | --- |
-| `acorn_wr_nic.py` | CLE-215+, XC7A200T / GTP | Main and helper MMCM; optional main GTP TXPI | Baseboard Mini USB UART; SFP0, or `--sfp 1` |
+| `acorn_wr_nic.py` | CLE-215+, XC7A200T / GTP | Main and helper MMCM; optional main GTP TXPI | Baseboard Mini USB UART; SFP0, or `--sfp 1` (`--baseboard standard`: SFP0, see below) |
 | `spec_a7_wr_nic.py` | SPEC-A7 / GTP | Main AD5683R ×2, helper AD5683R ×1 | USB UART; SFP0 / J12 |
 | `hyvision_pcie_opt01_revf.py` | XC7K70T / GTX | Main and helper MMCM | J7 UART, pins 37/38; SFP0 / CN1, or `--sfp 1` for CN2 |
 | `tang_mega_138k_pro_wr.py` | GW5AST-138B / LiteEth raw SerDes | Main MS5351 PLL fraction (I2C), helper GW5A PLL phase steps | USB UARTBone/WR console; SFP0, or `--sfp 1` |
-| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini SFP0 and SFP1 |
-| `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes, RGMII | Ethernet link check, or PCIe NIC (`--with-pcie`), no WR | UARTBone; SFP0, `--sfp 1`, `--sfp both` (PCIe) or `--eth-phy rgmii` |
-| `spec_a7_liteeth_nic.py` | SPEC-A7 / GTP | Ethernet only, no WR | SFP0 / J12 |
+| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | `--eth-ports`: Baseboard Mini `sfp0,sfp1` (default), Standard `sfp0` |
+| `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes, RGMII | Ethernet link check, or PCIe NIC (`--with-pcie`), no WR | UARTBone; `--eth-ports`: `sfp0` (default), `sfp1`, `rj45`, several with PCIe |
+| `spec_a7_liteeth_nic.py` | SPEC-A7 / GTP | Ethernet only, no WR | `--eth-ports`: `sfp0` (J12, default) or `sfp1` |
 | `spec_a7_bringup.py` | SPEC-A7 XC7A35T / optional GTP | Bring-up SoC, no WR | USB UART; optional Ethernet on `--eth-sfp 0` (J12) or `1` |
 
 `spec_a7_platform.py` defines board resources; it is not a separate design.
@@ -125,6 +125,71 @@ Acorn SFP EEPROM routing still requires the baseboard jumper/physical checks
 in [the bench guide](wr_usb_bench.md); a WR link alone does not verify module
 identification or a calibration database match.
 
+## Ethernet ports of the LiteEth NICs
+
+`acorn_liteeth_nic.py`, `tang_mega_138k_pro_liteeth_nic.py` and
+`spec_a7_liteeth_nic.py` take the same options (`litex_wr_nic/eth_ports.py`):
+
+- `--eth-ports`: the connectors to use, comma-separated, one NIC interface each
+  in this order (`ethmac0`, `ethmac1`...). Each target accepts its board's
+  connectors.
+- `--sfp-phy`: the line standard of the SFP cages, `1000basex` by default. The
+  SFP cages of a NIC run at one rate (they share the Acorn's GTP Ethernet PLL, or
+  the Tang's Q1 SerDes configuration). RJ45 ports are RGMII (10/100/1000).
+
+| Target | `--eth-ports` (default) | `--sfp-phy` |
+| --- | --- | --- |
+| `acorn_liteeth_nic.py` (Baseboard Mini) | `sfp0`, `sfp1` (`sfp0,sfp1`) | `1000basex`, `2500basex` |
+| `acorn_liteeth_nic.py --baseboard standard` | `sfp0` (`sfp0`) | `1000basex`, `2500basex` |
+| `tang_mega_138k_pro_liteeth_nic.py` | `sfp0`, `sfp1`, `rj45`; SFP cages first, several with `--with-pcie` (`sfp0`) | `1000basex`, `2500basex` (both cages, PCIe) |
+| `spec_a7_liteeth_nic.py` | `sfp0` or `sfp1`, one at a time (`sfp0`) | `1000basex` |
+
+`5gbaser` (5.15625 Gb/s) and `10gbaser` (10.3125 Gb/s) are the names for the
+next standards. On the Acorn the GTP reaches 6.6 Gb/s at most (5GBASE-R at best);
+the GW5 SerDes reaches 12.5 Gb/s, with one PLL per lane (mixed rates possible).
+
+2500BASE-X on the Acorn (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`)
+uses the GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four
+code-groups per clock and LiteEth's 32-bit PCS, as on the Tang
+(`litex_wr_nic/gateware/basex32.py`). LiteEth's `A7_2500BASEX` (8-bit PCS at
+312.5 MHz) missed timing on the Acorn. Two clocks per direction at the GTP fill
+its clock region with the PCIe GTP, so the second SFP PHY takes its TX clocks
+from the first. Tested on a Baseboard Mini against the Tang 2500BASE-X image over
+DAC cables: timing met (WNS +0.26 ns), both links up, 0 CRC errors, UDP 1.18-1.19
+Gbit/s with 0 loss from the Acorn, TCP about 1.0 Gbit/s into the Acorn (host
+DMA/driver bound).
+
+### Acorn baseboards
+
+`--baseboard` (`acorn_liteeth_nic.py`, `acorn_wr_nic.py`) selects the LiteX Acorn
+Baseboard: `mini` (default) or `standard` (`litex_wr_nic/acorn_baseboard.py`).
+Both take the Acorn in an M.2 connector but route its GTP lanes differently:
+
+| Acorn pins (TX / RX) | GTP | Mini | Standard |
+| --- | --- | --- | --- |
+| B4 / B8 | X0Y4 | SFP1 | ECP5 link |
+| D5 / D11 | X0Y5 | SFP0 | PCIe x1 edge |
+| B6 / B10 | X0Y6 | SATA | M.2 SSD |
+| D7 / D9 | X0Y7 | PCIe x1 edge | SFP |
+
+The Standard baseboard also has an ECP5 with the RJ45 port (KSZ9031 RGMII PHY),
+the SFP's I2C/LOS/fault pins and the USB UART: the Acorn reaches none of them.
+An RJ45 NIC port on it would need an ECP5 design bridging the RGMII PHY to the
+Acorn over their SerDes link (not available). The Acorn UART pins are on headers
+J15 (TX, CLKREQ#) and J4 (RX, SMB_ALERT#, 1.8 V), and its JTAG is chained after
+the ECP5's (or alone with the J12 bypass jumper).
+
+The Standard support is written from the baseboard schematic (rev 0.95) and is
+not tested on hardware. To check on a Standard baseboard:
+
+- `acorn_liteeth_nic.py --baseboard standard`: PCIe enumeration (the PCIe GTP on
+  X0Y5), the SFP link at 1000BASE-X, then `--sfp-phy 2500basex`.
+- The SFP polarity: the baseboard swaps the SFP TX pair and the Acorn's polarity
+  on that lane is not documented. The default is the Mini's (TX 0, RX 1); the
+  `sfp_polarity` CSR (`tx`, `rx` fields) changes it without a rebuild.
+- `acorn_wr_nic.py --baseboard standard`: the WR link on the SFP (no SFP EEPROM
+  reachable: the WR core's I2C goes to the baseboard's I2C-SPI bridge).
+
 ## Ethernet and bring-up builds
 
 These designs do not include WR firmware or the WR console:
@@ -132,7 +197,7 @@ These designs do not include WR firmware or the WR console:
 ```sh
 python3 acorn_liteeth_nic.py --build --skip-software-headers --output-dir build/acorn-liteeth
 python3 tang_mega_138k_pro_liteeth_nic.py --build --output-dir build/tang-liteeth
-python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --sfp both --with-spi-flash --pcie-serdes-csr <x4.csr> --skip-software-headers --output-dir build/tang-pcie-nic
+python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --with-spi-flash --pcie-serdes-csr <x4.csr> --skip-software-headers --output-dir build/tang-pcie-nic
 python3 spec_a7_liteeth_nic.py --build --skip-software-headers --output-dir build/spec-liteeth
 python3 spec_a7_bringup.py --build --output-dir build/spec-bringup
 python3 spec_a7_bringup.py --build --with-hyperram --with-etherbone --output-dir build/spec-bringup-etherbone
@@ -143,8 +208,9 @@ clock frequencies over UARTBone; see the
 [Tang guide](tang_mega_138k_pro.md#pll-a-or-pll-b). With `--with-pcie` the same script builds a
 PCIe NIC on the SFP cages or the RJ45 port; see the
 [Tang guide](tang_mega_138k_pro.md#pcie-nic).
-Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
-`eth_link_status` (bits 0/1 for SFP0/SFP1) over JTAGBone.
+Without a PCIe host, `acorn_liteeth_nic.py` reports the PCS links in
+`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default) over
+JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link

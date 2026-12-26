@@ -162,14 +162,15 @@ path with `main_i2c_sel` selects the SFP0/SFP1 EEPROMs on channels 0/1.
 `tang_mega_138k_pro_liteeth_nic.py --with-pcie` builds a LitePCIe/LiteEth NIC:
 the dock's PCIe x4 edge (Gowin hard controller, LitePCIe `GW5APCIEPHY`, 64-bit
 core datapath, MSI) carries LiteEth MACs to the host, through the NIC driver in
-`litex_wr_nic/software/kernel`, as on the Acorn. The MAC is on an SFP cage
-(`--sfp 0`, `1` or `both`, see below) or on the dock's RJ45 port
-(`--eth-phy rgmii`: RGMII PHY, 25 MHz reference from the FPGA on `ephy_clk`).
+`litex_wr_nic/software/kernel`, as on the Acorn. `--eth-ports` lists the
+connectors, one NIC interface each in this order: `sfp0` and/or `sfp1` (see
+below), then `rj45` (RGMII PHY, 25 MHz reference from the FPGA on `ephy_clk`).
+`--sfp-phy` sets the SFP line standard (`1000basex` by default, or `2500basex`).
 It has no White Rabbit and no PTM (the Gowin IP has none). UARTBone stays on the
 debugger UART for host-less checks; LED 0 shows the PCIe link.
 
 ```sh
-python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --sfp both --with-spi-flash \
+python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --with-spi-flash \
     --pcie-serdes-csr <x4.csr> --output-dir build/tang-pcie-nic
 ```
 
@@ -201,7 +202,7 @@ with 0 errors (about 470 Mbit/s), no AER errors and no TX timeouts.
 
 ### SFP NIC
 
-`--with-pcie --eth-phy 1000basex --sfp N` puts the MAC on SFP N (Q1 lane N,
+`--with-pcie --eth-ports sfpN` puts the MAC on SFP N (Q1 lane N,
 LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
 
 - Gowin PnR only accepts a GW5 quad in the same Verilog module as the
@@ -219,7 +220,7 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   counts these resets): after the host loads the driver, the lane sometimes
   stays locked but not aligned until a PHY reset.
 - LEDs 1-3 show the SFP status (PLL, CDR, link).
-- `--sfp both` gives one NIC interface per cage (two MACs and DMAs, PHYs
+- `--eth-ports sfp0,sfp1` gives one NIC interface per cage (two MACs and DMAs, PHYs
   `ethphy0`/`ethphy1`, CSRs `sfp0_*`/`sfp1_*`, LEDs 1/2 = SFP0/SFP1 link). LiteEth
   configures one lane at a time (the other lane disabled), so the two lanes use a
   configuration generated with Gowin's generator from LiteEth's TOML with both
@@ -229,8 +230,8 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   Acorn's two SFP ports: both links up, 30000 frames each way on each port with
   0 errors, both ports at once with 0 errors, and with the Acorn's SFP1 PHY held
   in reset only SFP1 went down, reset itself every 2 s and relinked.
-- `--with-rj45` adds the RJ45 port as one more NIC interface after the SFP
-  ports (`--sfp both --with-rj45`: three MACs and DMAs, PHYs `ethphy0`-`ethphy2`,
+- `rj45` after the SFP ports adds the RJ45 port as one more NIC interface
+  (`--eth-ports sfp0,sfp1,rj45`: three MACs and DMAs, PHYs `ethphy0`-`ethphy2`,
   the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing is tight: with
   litex_wr_nic #127 it met with `place_option 4` and `route_option 1` only (out of
   12 tries). Tested in the PC, the RJ45 port on a USB 1G adapter (crossover cable,
@@ -245,16 +246,17 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
     overflow (`ethmac2_sram_writer_errors` grows), as on the Acorn.
   - Without #127 the RJ45 port received about 0.2% of its frames as zeros (TCP into
     the Tang fell to 176 Mbit/s).
-- `--sfp-2500` (with `--sfp both`) runs both cages at 2500BASE-X
+- `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1`) runs both cages at 2500BASE-X
   (`litex_wr_nic/gateware/gw5_2500basex.py`). The lanes run at 3.125 Gb/s in raw
   20-bit mode with the 1:2 gearbox (four code-groups per 78.125 MHz clock), with
-  8b/10b in fabric and LiteEth's 32-bit PCS; a one-code-group PCS would need
-  312.5 MHz. The RX words are rotated so ordered sets start at byte 0, as that PCS
+  8b/10b in fabric and LiteEth's 32-bit PCS (`basex32.py`, shared with the
+  Acorn); a one-code-group PCS would need 312.5 MHz. The RX words are rotated so ordered sets start at byte 0, as that PCS
   expects. The SerDes configuration (`gw5_q1_2500_config.py`) comes from Gowin's
   generator. Timing met with `place_option 3` (lane clocks 84-99 MHz). Tested over
   the DAC cables against an Acorn with LiteEth's `A7_2500BASEX` on both ports
-  (`acorn_liteeth_nic.py --eth-2500`, loaded into RAM: that build misses timing at
-  312.5 MHz). Results:
+  (loaded into RAM; that build missed timing at 312.5 MHz). The Acorn's own
+  40-bit 2500BASE-X PHY (`acorn_liteeth_nic.py --sfp-phy 2500basex`) since met
+  timing and gave the same results against this image (see `doc/boards.md`). Results:
   - Both links come up at 2.5G and pass ping, with 0 CRC errors on either end.
   - TCP, one link at a time: about 1.1 Gbit/s in each direction.
   - UDP: 0 lost up to 1.19 Gbit/s, the most the host sent.

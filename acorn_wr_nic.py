@@ -15,7 +15,6 @@ from migen.genlib.cdc import MultiReg
 from litex.gen import *
 from litex.gen.genlib.misc import WaitTimer
 
-from litex_boards.platforms import sqrl_acorn
 
 from litex.build.generic_platform import *
 from litex.build.io               import DifferentialInput, DifferentialOutput
@@ -43,6 +42,8 @@ from litex_wr_nic.gateware.uart              import UARTShared
 from litex_wr_nic.gateware.soc               import LiteXWRNICSoC
 from litex_wr_nic.gateware.time              import TimeGenerator
 from litex_wr_nic.gateware.qpll              import SharedQPLL
+from litex_wr_nic.acorn_baseboard            import (ACORN_BASEBOARDS, ACORN_BASEBOARD_DEFAULT,
+    acorn_baseboard, acorn_platform, pcie_gtp_loc_commands)
 from litex_wr_nic.gateware.ad5683r.core      import AD5683RDAC
 from litex_wr_nic.gateware.ad9516.core       import AD9516PLL, AD9516_MAIN_CONFIG, AD9516_EXT_CONFIG
 from litex_wr_nic.gateware.measurement       import MultiClkMeasurement
@@ -136,13 +137,19 @@ class BaseSoC(LiteXWRNICSoC):
 
         # Main clock actuator.
         wr_refclk_tuning = "mmcm",
+
+        # LiteX Acorn Baseboard: "mini" or "standard" (see litex_wr_nic/acorn_baseboard.py).
+        baseboard = ACORN_BASEBOARD_DEFAULT,
     ):
         if wr_refclk_tuning not in ("mmcm", "txpi"):
             raise ValueError(f"Unsupported WR reference clock tuning: {wr_refclk_tuning}")
         # Platform ---------------------------------------------------------------------------------
 
-        platform = sqrl_acorn.Platform()
-        platform.add_extension(sqrl_acorn._litex_acorn_baseboard_mini_io, prepend=True)
+        bb = acorn_baseboard(baseboard)
+        if f"sfp{white_rabbit_sfp_connector}" not in bb["eth_ports"]:
+            raise ValueError(f"--sfp: the {bb['name']} has no SFP{white_rabbit_sfp_connector} "
+                f"(SFP cages: {', '.join(p.upper() for p in bb['eth_ports'])}).")
+        platform = acorn_platform(baseboard)
         platform.add_extension([
             ("pps_out",    0, Pins("H5"), IOStandard("LVCMOS33")),
             ("wr_clk_out", 0, Pins("J5"), IOStandard("LVCMOS33")),
@@ -180,7 +187,7 @@ class BaseSoC(LiteXWRNICSoC):
 
         SoCMini.__init__(self, platform,
             clk_freq      = sys_clk_freq,
-            ident         = "LiteX-WR-NIC on Acorn Baseboard Mini.",
+            ident         = f"LiteX-WR-NIC on {bb['short_name']}.",
             ident_version = True,
         )
 
@@ -240,8 +247,7 @@ class BaseSoC(LiteXWRNICSoC):
             self.comb += ClockSignal("refclk_pcie").eq(self.pcie_phy.pcie_refclk)
             self.pcie_phy.use_external_qpll(qpll_channel=self.qpll.get_channel("pcie"))
             platform.add_period_constraint(self.crg.cd_sys.clk, 1e9/sys_clk_freq)
-            platform.toolchain.pre_placement_commands.append("reset_property LOC [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
-            platform.toolchain.pre_placement_commands.append("set_property LOC GTPE2_CHANNEL_X0Y7 [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
+            platform.toolchain.pre_placement_commands.extend(pcie_gtp_loc_commands(baseboard))
 
             # PCIe <-> Sys-Clk false paths.
             # Resolve clocks through surviving domain nets. Unused optional
@@ -276,11 +282,14 @@ class BaseSoC(LiteXWRNICSoC):
                 with_softpll_debug = with_wr_pll_debug,
 
                 # SFP.
-                # The baseboard exposes a single SFP I2C bus (sfp_i2c 0), whatever the WR cage.
+                # The Mini exposes a single SFP I2C bus (sfp_i2c 0), whatever the WR cage; on the
+                # Standard the SFP I2C is on the ECP5 (sfp_i2c 0: no SFP EEPROM, see acorn_baseboard).
                 sfp_pads        = platform.request("sfp",     white_rabbit_sfp_connector),
                 sfp_i2c_pads    = platform.request("sfp_i2c", 0),
-                sfp_tx_polarity = 0, # Inverted on Acorn and on baseboard.
-                sfp_rx_polarity = 1, # Inverted on Acorn.
+                # Mini: TX inverted on the Acorn and on the baseboard, RX on the Acorn. Standard: same
+                # default, not verified (see acorn_baseboard).
+                sfp_tx_polarity = 0,
+                sfp_rx_polarity = 1,
 
                 # QPLL.
                 qpll            = self.qpll,
@@ -451,7 +460,7 @@ class BaseSoC(LiteXWRNICSoC):
 # Build --------------------------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="LiteX-WR-NIC on Acorn Baseboard Mini.")
+    parser = argparse.ArgumentParser(description="LiteX-WR-NIC on SQRL Acorn with a LiteX Acorn Baseboard (Mini or Standard).")
 
     # Build/Load/Flash Arguments.
     # ---------------------------
@@ -467,8 +476,10 @@ def main():
     parser.add_argument("--wr-cpu-variant", default=None,
         help="LiteX WR CPU variant (VexRiscv defaults to lite).")
     parser.add_argument("--output-dir", default=None, help="Build directory.")
+    parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
+        help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     parser.add_argument("--sfp", default=0, type=int, choices=[0, 1],
-        help="Baseboard SFP cage carrying the WR link (default: 0).")
+        help="Baseboard SFP cage carrying the WR link (default: 0; the Standard has SFP0 only).")
     parser.add_argument("--wr-refclk-tuning", default="mmcm", choices=["mmcm", "txpi"],
         help="WR main-clock actuator (default: mmcm; txpi uses the GTP phase interpolator).")
     parser.add_argument("--with-pps-in", action="store_true",
@@ -499,15 +510,19 @@ def main():
 
     # Build SoC/Gateware (with integrated Firmware).
     # ----------------------------------------------
-    soc = BaseSoC(
-        white_rabbit_sfp_connector = args.sfp,
-        wr_refclk_tuning = args.wr_refclk_tuning,
-        wr_cpu_type    = args.wr_cpu_type,
-        wr_cpu_variant = args.wr_cpu_variant,
-        wr_cpu_memory  = args.wr_cpu_memory,
-        with_wr_pll_debug = args.with_wr_pll_debug,
-        with_pps_in       = args.with_pps_in,
-    )
+    try:
+        soc = BaseSoC(
+            baseboard        = args.baseboard,
+            white_rabbit_sfp_connector = args.sfp,
+            wr_refclk_tuning = args.wr_refclk_tuning,
+            wr_cpu_type    = args.wr_cpu_type,
+            wr_cpu_variant = args.wr_cpu_variant,
+            wr_cpu_memory  = args.wr_cpu_memory,
+            with_wr_pll_debug = args.with_wr_pll_debug,
+            with_pps_in       = args.with_pps_in,
+        )
+    except ValueError as e:
+        parser.error(str(e))
     if args.with_wishbone_fabric_interface_probe:
         soc.add_wishbone_fabric_interface_probe()
     if args.with_wishbone_slave_probe:

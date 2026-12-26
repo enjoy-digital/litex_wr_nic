@@ -12,7 +12,11 @@ Link check (default): the same GW5 SerDes lane and dock reference clock as
 tang_mega_138k_pro_wr.py (MS5351 PLL0, 100 MHz on Q1 REFCLK1), but with LiteEth's own 1000BASE-X
 PCS and autonegotiation instead of the WR endpoint. It checks the SFP physical layer against any
 1000BASE-X peer (e.g. acorn_liteeth_nic.py) without WR firmware, clock actuators or a host
-Ethernet interface. `--eth-phy rgmii` checks the dock's RJ45 port (RGMII PHY) the same way.
+Ethernet interface. `--eth-ports rj45` checks the dock's RJ45 port (RGMII PHY) the same way.
+
+Ethernet ports (`--eth-ports`, one NIC interface each, in this order): `sfp0` and/or `sfp1` (SFP
+cages, Q1 lanes 0/1, line standard `--sfp-phy`: 1000basex by default or 2500basex), then `rj45`
+(RGMII, 10/100/1000). Default: `sfp0`. Several ports need `--with-pcie`.
 
 PCIe NIC (`--with-pcie`): the dock's PCIe x4 edge (Gowin hard controller, LitePCIe GW5APCIEPHY)
 carries a LiteEth MAC on an SFP port (default) or the RJ45 port to the host, with the NIC driver of
@@ -30,12 +34,12 @@ link_up_events/link_down_events and tx/rx_clk_freq_value (SerDes clocks in Hz, a
 LEDs: 0 = PLL lock, 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. With RGMII,
 rx_clk_freq_value measures the PHY's receive clock (125/25/2.5 MHz at 1000/100/10 Mbps).
 PCIe NIC CSRs: pcie_phy_link_status (status, rate, width, ltssm). LEDs: 0 = PCIe link up, and with
-an SFP port 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. `--sfp both` (PCIe only) gives one
-NIC interface per SFP cage, with the two-lane SerDes configuration (gw5_q1_dual_config.py), CSRs
-ethphy0/1 and sfp0_/sfp1_ link events and clock meters; LEDs 1/2 = SFP0/SFP1 link up.
-`--sfp-2500` (with `--sfp both --with-pcie`) runs both cages at 2500BASE-X (gw5_2500basex.py).
-`--with-rj45` (PCIe on SFP) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both
-SFP cages), its receive clock in rj45_rx_clk_freq.
+an SFP port 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. `--eth-ports sfp0,sfp1` (PCIe
+only) gives one NIC interface per SFP cage, with the two-lane SerDes configuration
+(gw5_q1_dual_config.py), CSRs ethphy0/1 and sfp0_/sfp1_ link events and clock meters; LEDs 1/2 =
+SFP0/SFP1 link up. `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1 --with-pcie`) runs both
+cages at 2500BASE-X (gw5_2500basex.py). `rj45` after SFP ports (PCIe only) adds the RJ45 port as
+the last NIC interface (e.g. ethphy2 after both SFP cages), its receive clock in rj45_rx_clk_freq.
 """
 
 import argparse
@@ -65,6 +69,8 @@ from liteeth.phy.gw5rgmii import LiteEthPHYRGMII
 from litepcie.phy.gw5apciephy import GW5APCIEPHY
 from litepcie.software import generate_litepcie_software_headers
 
+from litex_wr_nic.eth_ports import (SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy, sfp_index,
+    add_eth_port_arguments)
 from litex_wr_nic.gateware.soc import LiteXWRNICSoC
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
@@ -180,25 +186,39 @@ class FPGAReload(LiteXModule):
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
+TANG_ETH_PORTS = ["sfp0", "sfp1", "rj45"]
+TANG_SFP_PHYS  = ["1000basex", "2500basex"]
+
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, eth_phy="1000basex", sfp=0, with_pcie=False, sys_clk_freq=None,
+    def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False, with_rj45=False, sfp_2500=False):
-        if sfp_2500 and (eth_phy != "1000basex" or not with_pcie or isinstance(sfp, int) or sorted(sfp) != [0, 1]):
-            raise ValueError("2500BASE-X (--sfp-2500) is only supported on both SFP cages "
-                "(--sfp both) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
-        if with_rj45 and (eth_phy != "1000basex" or not with_pcie):
-            raise ValueError("The RJ45 port as an extra NIC interface (--with-rj45) needs an SFP "
-                "port and --with-pcie (--eth-phy rgmii alone gives an RJ45-only NIC).")
-        if with_pcie and eth_phy == "1000basex" and pcie_serdes_csr is None:
+        with_spi_flash=False):
+        # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
+        board     = "the Tang Mega 138K Pro"
+        eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
+        check_sfp_phy(sfp_phy, TANG_SFP_PHYS, board=board)
+        sfps      = [sfp_index(p) for p in eth_ports if sfp_index(p) is not None]
+        with_rj45 = "rj45" in eth_ports
+        if eth_ports != [f"sfp{n}" for n in sorted(sfps)] + (["rj45"] if with_rj45 else []):
+            raise ValueError("--eth-ports: SFP cages in order (sfp0 before sfp1), then rj45 (the "
+                "RJ45 port is the last NIC interface).")
+        if len(eth_ports) > 1 and not with_pcie:
+            raise ValueError("--eth-ports: several Ethernet ports are only supported with --with-pcie "
+                "(link check: one port).")
+        if sfp_phy != SFP_PHY_DEFAULT and not sfps:
+            raise ValueError("--sfp-phy: no SFP port in --eth-ports (the RJ45 port is RGMII).")
+        if sfp_phy == "2500basex" and (sfps != [0, 1] or not with_pcie):
+            raise ValueError("--sfp-phy 2500basex is only supported on both SFP cages "
+                "(--eth-ports sfp0,sfp1) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
+        if with_pcie and sfps and pcie_serdes_csr is None:
             raise ValueError("An SFP port with PCIe needs the PCIe SerDes configuration "
-                "(--pcie-serdes-csr) to combine with the SFP lane's.")
-        sfps = [sfp] if isinstance(sfp, int) else sorted(sfp)
-        if eth_phy == "1000basex" and (not sfps or not set(sfps) <= {0, 1}):
-            raise ValueError("SFP cages are 0 and 1.")
-        if eth_phy == "1000basex" and len(sfps) > 1 and not with_pcie:
-            raise ValueError("Both SFP cages are only supported with --with-pcie (one SerDes "
-                "wrapper for both Q1 lanes).")
+                "(--pcie-serdes-csr) to combine with the SFP lanes'.")
+        # Internal names: eth_phy is the main port's PHY (SFP cages, or the RJ45 port alone);
+        # with_rj45 adds the RJ45 port after the SFP cages.
+        eth_phy   = "1000basex" if sfps else "rgmii"
+        with_rj45 = with_rj45 and bool(sfps)
+        sfp       = sfps[0] if len(sfps) == 1 else sfps
+        sfp_2500  = sfp_phy == "2500basex"
         if sys_clk_freq is None:
             sys_clk_freq = 75e6 if with_pcie else 50e6
         platform = sipeed_tang_mega_138k_pro.Platform()
@@ -423,16 +443,12 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--build",      action="store_true",                 help="Build the bitstream.")
     parser.add_argument("--load",       action="store_true",                 help="Load the bitstream.")
-    parser.add_argument("--eth-phy",    default="1000basex", choices=["1000basex", "rgmii"],
-        help="Ethernet port: SFP (1000basex, default) or the dock's RJ45 port (rgmii).")
-    parser.add_argument("--sfp",        default="0", choices=["0", "1", "both"],
-        help="SFP cage: 0 (default), 1, or both (one NIC interface per cage).")
-    parser.add_argument("--sfp-2500",   action="store_true",
-        help="With --with-pcie --sfp both: 2500BASE-X (3.125 Gb/s) on both SFP cages instead of 1000BASE-X.")
-    parser.add_argument("--with-rj45",  action="store_true",
-        help="With --with-pcie on SFP: the RJ45 port as one more NIC interface, after the SFP ports.")
+    add_eth_port_arguments(parser,
+        ports_help    = "sfp0, sfp1, rj45 (SFP cages first; several ports need --with-pcie)",
+        default_ports = "sfp0",
+        sfp_phys      = TANG_SFP_PHYS)
     parser.add_argument("--with-pcie",  action="store_true",
-        help="PCIe NIC on the dock's PCIe x4 edge (on the SFP port, or RJ45 with --eth-phy rgmii).")
+        help="PCIe NIC on the dock's PCIe x4 edge, one NIC interface per --eth-ports port.")
     parser.add_argument("--pcie-serdes-csr", default=None,
         help="GW5 SerDes configuration (.csr) for the PCIe quad; Gowin requires one and the "
              "LitePCIe IP does not provide it yet. Combined with the SFP lane's on an SFP port.")
@@ -448,12 +464,10 @@ def main():
     args = parser.parse_args()
 
     try:
-        sfp = [0, 1] if args.sfp == "both" else int(args.sfp)
-        soc = BaseSoC(eth_phy=args.eth_phy, sfp=sfp, with_pcie=args.with_pcie,
+        soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
-            analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"),
-            with_rj45=args.with_rj45, sfp_2500=args.sfp_2500)
+            analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, output_dir=args.output_dir,

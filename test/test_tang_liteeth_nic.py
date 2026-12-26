@@ -60,7 +60,7 @@ Customized_PHY_Top Customized_PHY_Top_inst (
 
 def test_pcie_nic_on_the_rj45_port():
     r = _run_fresh("""
-soc = target.BaseSoC(eth_phy="rgmii", with_pcie=True)
+soc = target.BaseSoC(eth_ports="rj45", with_pcie=True)
 print(json.dumps(dict(
     nlanes     = soc.pcie_phy.nlanes,
     data_width = soc.pcie_phy.data_width,
@@ -82,7 +82,7 @@ def test_pcie_serdes_csr_and_clock_constraints(tmp_path):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0xb00000,0x00FFAA55)\n")
     r = _run_fresh(f"""
-soc = target.BaseSoC(eth_phy="rgmii", with_pcie=True, pcie_serdes_csr={str(csr)!r})
+soc = target.BaseSoC(eth_ports="rj45", with_pcie=True, pcie_serdes_csr={str(csr)!r})
 toolchain = soc.platform.toolchain
 print(json.dumps(dict(
     tcl     = toolchain.additional_tcl_commands,
@@ -98,7 +98,7 @@ print(json.dumps(dict(
 
 def test_sfp_and_pcie_need_the_pcie_serdes_configuration():
     with pytest.raises(ValueError, match="pcie-serdes-csr"):
-        target.BaseSoC(eth_phy="1000basex", with_pcie=True)
+        target.BaseSoC(eth_ports="sfp0", with_pcie=True)
 
 
 def test_combined_serdes_configuration_keeps_the_lane_q1_and_the_pcie_q0_writes():
@@ -132,7 +132,7 @@ def test_pcie_nic_on_an_sfp_port(tmp_path, sfp):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
     r = _run_fresh(f"""
-soc = target.BaseSoC(eth_phy="1000basex", sfp={sfp}, with_pcie=True, pcie_serdes_csr={str(csr)!r})
+soc = target.BaseSoC(eth_ports="sfp{sfp}", with_pcie=True, pcie_serdes_csr={str(csr)!r})
 print(json.dumps(dict(
     tcl     = soc.platform.toolchain.additional_tcl_commands,
     modules = [n for n in ("ethmac0", "pcie_dma0", "link_up_events", "tx_clk_freq") if hasattr(soc, n)],
@@ -157,7 +157,7 @@ def test_pcie_nic_on_both_sfp_ports(tmp_path):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
     r = _run_fresh(f"""
-soc = target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_pcie=True, pcie_serdes_csr={str(csr)!r})
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", with_pcie=True, pcie_serdes_csr={str(csr)!r})
 names = ("ethphy0", "ethphy1", "ethmac0", "ethmac1", "pcie_dma0", "pcie_dma1",
     "sfp0_link_up_events", "sfp1_link_down_events", "sfp0_tx_clk_freq", "sfp1_rx_clk_freq")
 print(json.dumps(dict(
@@ -186,12 +186,12 @@ print(json.dumps(dict(
 
 @pytest.mark.parametrize("sfp", [[0, 1], 1])
 def test_pcie_nic_on_the_sfp_ports_and_the_rj45_port(tmp_path, sfp):
-    """--with-rj45: the RJ45 port as the last NIC interface, after the SFP ports."""
+    """rj45 after SFP ports in --eth-ports: the RJ45 port as the last NIC interface."""
+    eth_ports = ",".join(f"sfp{n}" for n in (sfp if isinstance(sfp, list) else [sfp])) + ",rj45"
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
     r = _run_fresh(f"""
-soc = target.BaseSoC(eth_phy="1000basex", sfp={sfp!r}, with_pcie=True, pcie_serdes_csr={str(csr)!r},
-    with_rj45=True)
+soc = target.BaseSoC(eth_ports={eth_ports!r}, with_pcie=True, pcie_serdes_csr={str(csr)!r})
 names = ("ethphy", "ethphy0", "ethphy1", "ethphy2", "ethmac0", "ethmac1", "ethmac2",
     "pcie_dma0", "pcie_dma1", "pcie_dma2", "rj45_rx_clk_freq")
 print(json.dumps(dict(
@@ -221,8 +221,8 @@ def test_pcie_nic_on_both_sfp_ports_at_2500basex(tmp_path):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
     r = _run_fresh(f"""
-soc = target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_pcie=True, pcie_serdes_csr={str(csr)!r},
-    sfp_2500=True)
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex", with_pcie=True,
+    pcie_serdes_csr={str(csr)!r})
 print(json.dumps(dict(
     tcl     = soc.platform.toolchain.additional_tcl_commands,
     phys    = [type(p).__name__ for p in soc.ethphys],
@@ -245,22 +245,33 @@ print(json.dumps(dict(
 def test_2500basex_needs_both_sfp_ports_and_pcie(tmp_path):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
-    with pytest.raises(ValueError, match="sfp-2500"):
-        target.BaseSoC(eth_phy="1000basex", sfp=0, with_pcie=True, pcie_serdes_csr=str(csr), sfp_2500=True)
-    with pytest.raises(ValueError, match="sfp-2500"):
-        target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], sfp_2500=True)
+    with pytest.raises(ValueError, match="sfp-phy 2500basex"):
+        target.BaseSoC(eth_ports="sfp0", sfp_phy="2500basex", with_pcie=True, pcie_serdes_csr=str(csr))
+    with pytest.raises(ValueError, match="several Ethernet ports"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex")
+    with pytest.raises(ValueError, match="no SFP port"):
+        target.BaseSoC(eth_ports="rj45", sfp_phy="2500basex", with_pcie=True)
+    with pytest.raises(ValueError, match="not supported"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="10gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
 
 
-def test_rj45_as_an_extra_port_needs_an_sfp_pcie_nic():
-    with pytest.raises(ValueError, match="with-rj45"):
-        target.BaseSoC(eth_phy="1000basex", sfp=[0, 1], with_rj45=True)
-    with pytest.raises(ValueError, match="with-rj45"):
-        target.BaseSoC(eth_phy="rgmii", with_pcie=True, with_rj45=True)
+def test_eth_ports_are_checked():
+    # Several ports need PCIe; the RJ45 port comes last; only the dock's connectors; no repeats.
+    with pytest.raises(ValueError, match="several Ethernet ports"):
+        target.BaseSoC(eth_ports="sfp0,rj45")
+    with pytest.raises(ValueError, match="then rj45"):
+        target.BaseSoC(eth_ports="rj45,sfp0", with_pcie=True)
+    with pytest.raises(ValueError, match="sfp0 before sfp1"):
+        target.BaseSoC(eth_ports="sfp1,sfp0", with_pcie=True)
+    with pytest.raises(ValueError, match="sfp2 is not an Ethernet port"):
+        target.BaseSoC(eth_ports="sfp2")
+    with pytest.raises(ValueError, match="twice"):
+        target.BaseSoC(eth_ports="sfp0,sfp0", with_pcie=True)
 
 
 def test_both_sfp_ports_need_pcie():
     with pytest.raises(ValueError):
-        target.BaseSoC(eth_phy="1000basex", sfp=[0, 1])
+        target.BaseSoC(eth_ports="sfp0,sfp1")
 
 
 def test_dual_lane_configuration_matches_the_single_lane_ones():
@@ -285,7 +296,7 @@ def test_dual_lane_configuration_matches_the_single_lane_ones():
 
 @pytest.mark.parametrize("sfp", [0, 1])
 def test_sfp_link_check_is_unchanged(sfp):
-    soc = target.BaseSoC(eth_phy="1000basex", sfp=sfp)
+    soc = target.BaseSoC(eth_ports=f"sfp{sfp}")
     assert soc.sys_clk_freq == 50e6
     assert not hasattr(soc, "pcie_phy")
     for name in ("link_up_events", "link_down_events", "tx_clk_freq", "rx_clk_freq"):
@@ -295,9 +306,9 @@ def test_sfp_link_check_is_unchanged(sfp):
 
 
 def test_spi_flash_option_adds_the_reload_csr():
-    soc = target.BaseSoC(eth_phy="rgmii", with_spi_flash=True)
+    soc = target.BaseSoC(eth_ports="rj45", with_spi_flash=True)
     assert hasattr(soc, "spiflash_mmap") and hasattr(soc, "reload")
-    assert not hasattr(target.BaseSoC(eth_phy="rgmii"), "reload")
+    assert not hasattr(target.BaseSoC(eth_ports="rj45"), "reload")
 
 
 def test_fpga_reload_pulses_reconfig_n_after_the_delay():
@@ -330,6 +341,6 @@ def test_fpga_reload_pin_is_released_at_power_up():
 
 
 def test_rgmii_link_check_measures_the_receive_clock():
-    soc = target.BaseSoC(eth_phy="rgmii")
+    soc = target.BaseSoC(eth_ports="rj45")
     assert hasattr(soc, "rx_clk_freq") and not hasattr(soc, "tx_clk_freq")
     assert not hasattr(soc, "pcie_phy")
