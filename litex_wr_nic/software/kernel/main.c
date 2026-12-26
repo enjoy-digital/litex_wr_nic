@@ -627,8 +627,10 @@ static int liteeth_napi_poll(struct napi_struct *napi, int budget)
 	work_done  = 0;
 	rx_pending = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_slots_addr);
 
-	/* A device that left the bus reads all ones: stop polling it. */
-	if (rx_pending == 0xffffffff) {
+	/* A device that left the bus reads all ones: stop polling it. With 32 RX slots, all of them
+	 * pending also reads all ones: check a register that never does (enable is 0 or 1). */
+	if (rx_pending == 0xffffffff &&
+	    litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_enable_addr) == 0xffffffff) {
 		napi_complete_done(napi, 0);
 		return 0;
 	}
@@ -658,7 +660,11 @@ static int liteeth_napi_poll(struct napi_struct *napi, int budget)
 
 	/* If the work done is less than the budget, complete NAPI */
 	if (work_done < budget) {
-		napi_complete_done(napi, work_done);
+		/* A slot reported pending after the read above had its MSI while NAPI was scheduled:
+		 * poll again, else it stays pending (and with all slots pending no MSI comes). */
+		if (napi_complete_done(napi, work_done) &&
+		    litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_slots_addr))
+			napi_schedule(napi);
 	}
 
 	return work_done;
