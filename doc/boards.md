@@ -182,8 +182,18 @@ CDR do not pass 5.15625 Gb/s; the NIC has no SFP rate-select control). The PCIe
 Gen2 x1 link (about 3.2 Gb/s of payload, shared by both ports) bounds the host
 throughput. Status: built with Vivado 2023.2 (timing-driven place/route
 directives for 5GBASE-R), timing met with SFP0 (WNS +0.075 ns, sys) and with
-SFP0+SFP1 (WNS +0.338 ns, sys); the GTP's clock region (X0Y4) then uses all of
-its 12 clocks. Not tested on hardware yet.
+SFP0+SFP1 (WNS +0.03 to +0.34 ns from one build to the next, sys); the GTP's
+clock region (X0Y4) then uses all of its 12 clocks. Tested on a Baseboard Mini
+(bitstream in RAM), SFP0 to SFP1 over a passive DAC cable, `liteeth1` in a
+network namespace of the same host: both links up, PRBS31 without errors over
+30 s in each direction (BER below 2e-11), PRBS31 without errors and link up in
+both GTP loopbacks (`sfp_polarity.rx` 0), ping flood without loss, no interface
+errors; iperf3 TCP about 540 Mbit/s each way (2500BASE-X on the same loop: about
+510 Mbit/s), UDP about 230 Mbit/s received with the rest dropped for lack of a
+free RX slot (`ethmacN_sram_writer_errors`): the host path (driver, one PCIe
+Gen2 x1 link carrying both ends) bounds it, not the line rate. 32 RX slots
+(`--eth-rx-slots 32`, the most the NIC supports) only gave TCP 572 Mbit/s.
+No 5GBASE-R link partner other than the Acorn itself has been tested yet.
 
 ### Acorn baseboards
 
