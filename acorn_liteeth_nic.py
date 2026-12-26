@@ -36,6 +36,7 @@ from liteeth.phy.a7_1000basex import A7_1000BASEX
 from litepcie.software import generate_litepcie_software
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
+from litex_wr_nic.gateware.a7_2500basex import A7_2500BASEX32
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
 
 # CRG ----------------------------------------------------------------------------------------------
@@ -71,7 +72,9 @@ class CRG(LiteXModule):
 # BaseSoC ------------------------------------------------------------------------------------------
 
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, pcie_device_id=None, **kwargs):
+    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, pcie_device_id=None,
+        eth_2500=False, **kwargs):
+        ethphy_cls = A7_2500BASEX32 if eth_2500 else A7_1000BASEX
         # Platform ---------------------------------------------------------------------------------
         platform = sqrl_acorn.Platform(variant="cle-215+")
         platform.add_extension(sqrl_acorn._litex_acorn_baseboard_mini_io, prepend=True)
@@ -86,6 +89,7 @@ class BaseSoC(LiteXWRNICSoC):
             with_eth            = True,
             eth_refclk_freq     = 156.25e6,
             eth_refclk_from_pll = True,
+            eth_linerate        = ethphy_cls.linerate,
         )
         self.qpll.enable_pll_refclk()
 
@@ -127,7 +131,7 @@ class BaseSoC(LiteXWRNICSoC):
 
         # Ethernet 0 -------------------------------------------------------------------------------
 
-        self.ethphy0 = A7_1000BASEX(
+        self.ethphy0 = ethphy_cls(
             qpll_channel = self.qpll.get_channel("eth"),
             data_pads    = self.platform.request("sfp", 0),
             sys_clk_freq = sys_clk_freq,
@@ -137,13 +141,13 @@ class BaseSoC(LiteXWRNICSoC):
             # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
             link_down_reset_time = 2.0,
         )
-        self.platform.add_period_constraint(self.ethphy0.txoutclk, 1e9/62.5e6)
-        self.platform.add_period_constraint(self.ethphy0.rxoutclk, 1e9/62.5e6)
+        self.platform.add_period_constraint(self.ethphy0.txoutclk, 1e9/self.ethphy0.txoutclk_freq)
+        self.platform.add_period_constraint(self.ethphy0.rxoutclk, 1e9/self.ethphy0.rxoutclk_freq)
         platform.add_false_path_constraints(self.ethphy0.txoutclk, self.ethphy0.rxoutclk, self.crg.cd_sys.clk)
 
         # Ethernet 1 -------------------------------------------------------------------------------
 
-        self.ethphy1 = A7_1000BASEX(
+        self.ethphy1 = ethphy_cls(
             qpll_channel = self.qpll.get_channel("eth"),
             data_pads    = self.platform.request("sfp", 1),
             sys_clk_freq = sys_clk_freq,
@@ -152,15 +156,17 @@ class BaseSoC(LiteXWRNICSoC):
             # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a
             # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
             link_down_reset_time = 2.0,
+            # 2500BASE-X: TX clocks from SFP0's PHY (clock region budget, see A7_2500BASEX32).
+            **({"tx_clocking": self.ethphy0} if eth_2500 else {}),
         )
-        self.platform.add_period_constraint(self.ethphy1.txoutclk, 1e9/62.5e6)
-        self.platform.add_period_constraint(self.ethphy1.rxoutclk, 1e9/62.5e6)
+        self.platform.add_period_constraint(self.ethphy1.txoutclk, 1e9/self.ethphy1.txoutclk_freq)
+        self.platform.add_period_constraint(self.ethphy1.rxoutclk, 1e9/self.ethphy1.rxoutclk_freq)
         platform.add_false_path_constraints(self.ethphy1.txoutclk, self.ethphy1.rxoutclk, self.crg.cd_sys.clk)
 
         # PCIe NIC ---------------------------------------------------------------------------------
 
         self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1],
-            eth_nrxslots = eth_rx_slots)
+            eth_nrxslots     = eth_rx_slots)
 
         # Leds -------------------------------------------------------------------------------------
 
@@ -214,13 +220,16 @@ def main():
         help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
     parser.add_argument("--eth-rx-slots", default=16, type=int,
         help="RX slots (2 KB each) per Ethernet port (default: 16; 4 dropped frames at ~650 Mb/s).")
+    parser.add_argument("--eth-2500", action="store_true",
+        help="2500BASE-X (3.125 Gb/s) on both SFP ports instead of 1000BASE-X.")
     parser.add_argument("--skip-software-headers", action="store_true",
         help="Do not overwrite the checked-in PCIe software headers.")
     args = parser.parse_args()
 
     # Build SoC.
     # ----------
-    soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, pcie_device_id=args.pcie_device_id)
+    soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, pcie_device_id=args.pcie_device_id,
+        eth_2500=args.eth_2500)
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))

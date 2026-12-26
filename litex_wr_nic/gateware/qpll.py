@@ -14,7 +14,8 @@ from liteeth.phy.a7_gtp import QPLLSettings, QPLL
 # Shared QPLL --------------------------------------------------------------------------------------
 
 class SharedQPLL(LiteXModule):
-    def __init__(self, platform, with_pcie=False, with_eth=False, eth_refclk_freq=125e6, eth_refclk_from_pll=True):
+    def __init__(self, platform, with_pcie=False, with_eth=False, eth_refclk_freq=125e6, eth_refclk_from_pll=True,
+        eth_linerate=1.25e9):
         self.platform = platform
         self.uses_gtgrefclk = False
 
@@ -36,7 +37,9 @@ class SharedQPLL(LiteXModule):
             eth_refclksel = 0b010 if with_pcie else 0b001
         qpll_eth_settings = QPLLSettings(
             refclksel  = eth_refclksel,
-            fbdiv      = 4,
+            # VCO = refclk*fbdiv*fbdiv_45: 2.5 GHz for 1.25 Gb/s (/4 GTP out div), 3.125 GHz for
+            # 3.125 Gb/s (2500BASE-X, /2).
+            fbdiv      = {1.25e9: 4, 3.125e9: 5}[eth_linerate],
             fbdiv_45   = {125e6: 5, 156.25e6 : 4}[eth_refclk_freq],
             refclk_div = 1,
         )
