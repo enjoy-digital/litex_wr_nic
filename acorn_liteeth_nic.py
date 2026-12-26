@@ -90,7 +90,8 @@ ACORN_SFP_REFCLKS = {
 }
 
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, pcie_device_id=None,
+    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=4,
+        with_rx_header=True, pcie_device_id=None,
         baseboard=ACORN_BASEBOARD_DEFAULT, eth_ports=None, sfp_phy=SFP_PHY_DEFAULT, **kwargs):
         bb = acorn_baseboard(baseboard)
         if eth_ports is not None and "rj45" in str(eth_ports).lower() and baseboard == "standard":
@@ -215,7 +216,9 @@ class BaseSoC(LiteXWRNICSoC):
         # PCIe NIC ---------------------------------------------------------------------------------
 
         self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys,
-            eth_nrxslots = eth_rx_slots)
+            eth_nrxslots   = eth_rx_slots,
+            eth_ntxslots   = eth_tx_slots,
+            with_rx_header = with_rx_header)
 
         # Leds -------------------------------------------------------------------------------------
 
@@ -271,6 +274,10 @@ def main():
         help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
     parser.add_argument("--eth-rx-slots", default=16, type=int,
         help="RX slots (2 KB each) per Ethernet port, 1 to 32 (default: 16; 4 dropped frames at ~650 Mb/s, measured at 1000BASE-X).")
+    parser.add_argument("--eth-tx-slots", default=4, type=int,
+        help="TX slots (2 KB each) per Ethernet port, 1 to 32 (default: 4).")
+    parser.add_argument("--no-rx-header", action="store_true",
+        help="Do not write the frame length before the RX frames in the host buffers (for a driver without support for it).")
     parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
         help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     add_eth_port_arguments(parser,
@@ -284,7 +291,8 @@ def main():
     # Build SoC.
     # ----------
     try:
-        soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, pcie_device_id=args.pcie_device_id,
+        soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
+            with_rx_header=not args.no_rx_header, pcie_device_id=args.pcie_device_id,
             baseboard=args.baseboard, eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
     except ValueError as e:
         parser.error(str(e))
@@ -305,6 +313,11 @@ def main():
 
     # Generate PCIe C Headers.
     # ------------------------
+    # Driver headers of this image: copy them next to the driver's sources to build it (the constants
+    # and registers depend on the ports, the slots and the RX header).
+    driver_headers = os.path.join(builder.output_dir, "driver")
+    os.makedirs(driver_headers, exist_ok=True)
+    generate_litepcie_software_headers(soc, driver_headers)
     if not args.skip_software_headers:
         generate_litepcie_software_headers(soc, "litex_wr_nic/software/kernel")
 

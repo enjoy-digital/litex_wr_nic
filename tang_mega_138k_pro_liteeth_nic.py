@@ -192,7 +192,7 @@ TANG_SFP_PHYS  = ["1000basex", "2500basex"]
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False):
+        with_spi_flash=False, with_rx_header=True):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -333,7 +333,8 @@ class BaseSoC(LiteXWRNICSoC):
             )
             # PERST# has no pull-up on the dock: standalone it would float and hold the NIC in reset.
             platform.toolchain.additional_cst_commands.append('IO_PORT "pcie_rst_n" PULL_MODE=UP;')
-            self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, with_ptm=False)
+            self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, with_ptm=False,
+                with_rx_header=with_rx_header)
             # The GW5 SerDes needs a configuration (csr) for its PCIe quad; the LitePCIe IP has
             # none yet, so it is given here. serdesRetiming relaxes the hard-block paths.
             platform.toolchain.options["serdesRetiming"] = 1
@@ -449,6 +450,8 @@ def main():
         sfp_phys      = TANG_SFP_PHYS)
     parser.add_argument("--with-pcie",  action="store_true",
         help="PCIe NIC on the dock's PCIe x4 edge, one NIC interface per --eth-ports port.")
+    parser.add_argument("--no-rx-header", action="store_true",
+        help="Do not write the frame length before the RX frames in the host buffers (for a driver without support for it).")
     parser.add_argument("--pcie-serdes-csr", default=None,
         help="GW5 SerDes configuration (.csr) for the PCIe quad; Gowin requires one and the "
              "LitePCIe IP does not provide it yet. Combined with the SFP lane's on an SFP port.")
@@ -467,6 +470,7 @@ def main():
         soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
+            with_rx_header=not args.no_rx_header,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))
@@ -474,9 +478,15 @@ def main():
         csr_csv=None if args.output_dir is None else f"{args.output_dir}/csr.csv")
     builder.build(run=args.build)
 
-    if args.with_pcie and not args.skip_software_headers:
-        generate_litepcie_software_headers(soc, os.path.join(os.path.dirname(__file__),
-            "litex_wr_nic", "software", "kernel"))
+    if args.with_pcie:
+        # Driver headers of this image: copy them next to the driver's sources to build it (the constants
+        # and registers depend on the ports, the slots and the RX header).
+        driver_headers = os.path.join(builder.output_dir, "driver")
+        os.makedirs(driver_headers, exist_ok=True)
+        generate_litepcie_software_headers(soc, driver_headers)
+        if not args.skip_software_headers:
+            generate_litepcie_software_headers(soc, os.path.join(os.path.dirname(__file__),
+                "litex_wr_nic", "software", "kernel"))
 
     if args.load:
         soc.platform.create_programmer().load_bitstream(builder.get_bitstream_filename(mode="sram"))

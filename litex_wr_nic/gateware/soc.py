@@ -6,16 +6,12 @@
 # Copyright (c) 2022 Tongchen126 <https://github.com/tongchen126>
 # SPDX-License-Identifier: BSD-2-Clause
 
-import sys
-
 from migen import *
 
 from litex.build    import tools
 from litex.build.io import SDROutput
 
 from litex.gen import *
-
-from litex.soc.interconnect import wishbone
 
 from litex.soc.integration.soc      import SoCRegion
 from litex.soc.integration.soc_core import *
@@ -24,9 +20,7 @@ from litescope import LiteScopeAnalyzer
 
 from litepcie.frontend.ptm  import PTMCapabilities, PTMRequester
 
-from litex_wr_nic.gateware.nic import sram
-sys.modules["liteeth.mac.sram"] = sram #  Replace Liteeth SRAM with our custom implementation.
-from litex_wr_nic.gateware.nic.dma import LitePCIe2WishboneDMA
+from litex_wr_nic.gateware.nic.mac import LiteEthPCIeMAC
 
 from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 
@@ -95,11 +89,19 @@ class LiteXWRNICSoC(SoCMini):
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
     def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
-        with_ptm=True):
+        with_ptm=True, with_rx_header=False):
+        """PCIe NIC: LitePCIe core, one Ethernet MAC and PCIe DMA per PHY.
+
+        ``with_rx_header``: write a header with the frame length before the RX frames in the host
+        buffers (ETHMACn_RX_HEADER constant, see LiteEthMACSRAMWriter). The driver has to know it."""
         # The NIC's SRAM slot logic (pending slots/clear) and the driver are 32-bit: 32 slots at most.
         for slots in [eth_ntxslots, eth_nrxslots]:
             if not (1 <= slots <= 32):
                 raise ValueError(f"Ethernet slots: {slots} not supported (1 to 32 per direction).")
+        # The packet SRAMs are 64-bit, and a RX slot is only reported after its last write request with
+        # 2 PHY words or more per request (see LiteEthMACSRAMWriter).
+        if pcie_phy.data_width != 64:
+            raise ValueError(f"PCIe PHY data width: {pcie_phy.data_width}-bit not supported (64-bit).")
 
         # PCIe MSIs.
         # ----------
@@ -135,108 +137,51 @@ class LiteXWRNICSoC(SoCMini):
             eth_phy_cd  = "eth"
             if len(eth_phys) > 1:
                 eth_phy_cd = f"ethphy{n}_eth"
-            if getattr(eth_phy, "mac_sys_datapath", False):
-                self.add_ethernet_sys_datapath(
-                    name       = ethmac_name,
-                    phy        = eth_phy,
-                    phy_cd     = eth_phy_cd,
-                    ntxslots   = eth_ntxslots,
-                    nrxslots   = eth_nrxslots,
-                    with_timing_constraints = with_timing_constraints,
-                )
-                ethmac = self.get_module(ethmac_name)
-            else:
-                self.add_ethernet(
-                    name       = ethmac_name,
-                    phy        = eth_phy,
-                    phy_cd     = eth_phy_cd,
-                    data_width = 64,
-                    ntxslots   = eth_ntxslots,
-                    nrxslots   = eth_nrxslots,
-                    with_timing_constraints = with_timing_constraints,
-                )
-                ethmac = self.get_module(ethmac_name)
-                del self.bus.slaves[f"{ethmac_name}_tx"] # Remove from SoC bus since directly connected to PCIe.
-                del self.bus.slaves[f"{ethmac_name}_rx"] # Remove from SoC bus since directly connected to PCIe.
+            self.add_ethernet_pcie_mac(
+                name           = ethmac_name,
+                phy            = eth_phy,
+                phy_cd         = eth_phy_cd,
+                ntxslots       = eth_ntxslots,
+                nrxslots       = eth_nrxslots,
+                with_rx_header = with_rx_header,
+                with_timing_constraints = with_timing_constraints,
+            )
+            ethmac = self.get_module(ethmac_name)
 
-            # RX Datapath: Ethernet (RX) -> PCIe -> Host.
-            # -------------------------------------------
-            align_bits = log2_int(512)
-            pcie_wb2pcie_dma = LitePCIe2WishboneDMA(
-                endpoint   = self.pcie_endpoint,
-                dma        = pcie_dma.writer,
-                data_width = 64,
-                mode       = "wb2pcie",
-            )
-            self.add_module(name=f"pcie_wb2pcie_dma{n}", module=pcie_wb2pcie_dma)
-            self.comb += [
-                pcie_wb2pcie_dma.desc.valid.eq(ethmac.interface.sram.writer.start),
-                ethmac.interface.sram.writer.ready.eq(pcie_wb2pcie_dma.desc.ready),
-                pcie_wb2pcie_dma.desc.bus_addr.eq(ethmac.interface.sram.writer.stat_fifo.source.slot * ethmac.slot_size.constant),
-                pcie_wb2pcie_dma.desc.host_addr.eq(ethmac.interface.sram.writer.pcie_host_addr),
-                pcie_wb2pcie_dma.desc.length[align_bits:].eq(ethmac.interface.sram.writer.stat_fifo.source.length[align_bits:] + 1),
-            ]
-            self.submodules += wishbone.InterconnectPointToPoint(
-                master = pcie_wb2pcie_dma.bus,
-                slave  = ethmac.bus_rx,
-            )
-
-            # TX Datapath: Host -> PCIe -> Ethernet (TX).
-            # -------------------------------------------
-            align_bits = log2_int(512)
-            pcie_pcie2wb_dma = LitePCIe2WishboneDMA(
-                endpoint   = self.pcie_endpoint,
-                dma        = pcie_dma.reader,
-                data_width = 64,
-                mode       = "pcie2wb",
-            )
-            self.add_module(name=f"pcie_pcie2wb_dma{n}", module=pcie_pcie2wb_dma)
-            self.comb += [
-                pcie_pcie2wb_dma.desc.valid.eq(ethmac.interface.sram.reader.start),
-                ethmac.interface.sram.reader.ready.eq(pcie_pcie2wb_dma.desc.ready),
-                pcie_pcie2wb_dma.desc.bus_addr.eq(ethmac.interface.sram.reader.cmd_fifo.source.slot * ethmac.slot_size.constant),
-                pcie_pcie2wb_dma.desc.host_addr.eq(ethmac.interface.sram.reader.pcie_host_addr),
-                pcie_pcie2wb_dma.desc.length[align_bits:].eq(ethmac.interface.sram.reader.cmd_fifo.source.length[align_bits:] + 1),
-            ]
-            self.submodules += wishbone.InterconnectPointToPoint(
-                master = pcie_pcie2wb_dma.bus,
-                slave  = ethmac.bus_tx,
-            )
+            # Ethernet <-> PCIe.
+            # ------------------
+            self.comb += ethmac.interface.connect_dma(pcie_dma)
 
             # Connect MSIs.
             # -------------
             self.comb += [
-                self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.writer.pcie_irq),
-                self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.reader.pcie_irq),
+                self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.writer.irq),
+                self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.reader.irq),
             ]
 
-    # Add Ethernet MAC (sys datapath) -------------------------------------------------------------
+    # Add Ethernet MAC (PCIe) ----------------------------------------------------------------------
 
-    def add_ethernet_sys_datapath(self, name, phy, phy_cd, ntxslots, nrxslots,
-        with_timing_constraints = True):
-        """64-bit Wishbone MAC with its preamble/CRC/padding stages in sys, for PHYs whose clock is
-        too fast for them (mac_sys_datapath): only the CDCs and the packet FIFOs run at the PHY clocks.
-        LiteX's add_ethernet only does that at 32-bit. Its SRAM is only reached by the PCIe DMAs: no
-        SoC bus slaves."""
-        from liteeth.mac import LiteEthMAC
+    def add_ethernet_pcie_mac(self, name, phy, phy_cd, ntxslots, nrxslots, with_rx_header=False,
+        with_timing_constraints=True):
+        """64-bit MAC with its SRAMs only reached by the PCIe DMAs: no SoC bus slaves.
+
+        For the PHYs whose clock is too fast for them (mac_sys_datapath), the preamble/CRC/padding
+        stages are in sys: only the CDCs and the packet FIFOs run at the PHY clocks."""
         self.check_if_exists(name)
-        ethmac = LiteEthMAC(
+        ethmac = LiteEthPCIeMAC(
             phy               = phy,
-            dw                = 64,
-            interface         = "wishbone",
-            endianness        = self.cpu.endianness,
             nrxslots          = nrxslots,
             ntxslots          = ntxslots,
-            with_sys_datapath = True,
+            with_sys_datapath = getattr(phy, "mac_sys_datapath", False),
+            with_rx_header    = with_rx_header,
         )
-        # The CDCs and packet FIFOs are still in the PHY's eth_tx/eth_rx domains.
         ethmac = ClockDomainsRenamer({
             "eth_tx": phy_cd + "_tx",
             "eth_rx": phy_cd + "_rx"})(ethmac)
         self.add_module(name=name, module=ethmac)
         self.bus.add_region(name, SoCRegion(
             origin = self.mem_map.get(name, None),
-            size   = (ethmac.rx_slots.constant + ethmac.tx_slots.constant)*ethmac.slot_size.constant,
+            size   = (nrxslots + ntxslots)*ethmac.slot_size.constant,
             linker = True,
             cached = False,
         ))

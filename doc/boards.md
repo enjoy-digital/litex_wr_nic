@@ -194,6 +194,8 @@ free RX slot (`ethmacN_sram_writer_errors`): the host path (driver, one PCIe
 Gen2 x1 link carrying both ends) bounds it, not the line rate. 32 RX slots
 (`--eth-rx-slots 32`, the most the NIC supports) only gave TCP 572 Mbit/s.
 No 5GBASE-R link partner other than the Acorn itself has been tested yet.
+These throughputs were measured before the NIC datapath prefetched the frames: see
+[NIC datapath and driver interface](nic_datapath.md) for its simulated rates.
 
 ### Acorn baseboards
 
