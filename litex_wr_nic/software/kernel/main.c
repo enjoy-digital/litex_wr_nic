@@ -289,6 +289,9 @@ static irqreturn_t litepcie_interrupt(int irq, void *data)
 #ifdef CSR_PCIE_MSI_CLEAR_ADDR
 	irq_vector = litepcie_readl(litepcie_dev, CSR_PCIE_MSI_VECTOR_ADDR);
 	irq_enable = litepcie_readl(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR);
+	/* A device that left the bus reads all ones: nothing valid to handle. */
+	if (irq_vector == 0xffffffff)
+		return IRQ_NONE;
 #else
 	/* Handle MSI MultiVector / MSI-X */
 	irq_vector = 0;
@@ -624,14 +627,23 @@ static int liteeth_napi_poll(struct napi_struct *napi, int budget)
 	work_done  = 0;
 	rx_pending = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_slots_addr);
 
+	/* A device that left the bus reads all ones: stop polling it. With 32 RX slots, all of them
+	 * pending also reads all ones: check a register that never does (enable is 0 or 1). */
+	if (rx_pending == 0xffffffff &&
+	    litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_enable_addr) == 0xffffffff) {
+		napi_complete_done(napi, 0);
+		return 0;
+	}
+
 	/* Process pending RX slots */
 	for (i = 0; i < liteeth_priv->num_rx_slots; i++) {
 		if (rx_pending & (1 << i)) {
 			/* Read the length of the pending slot */
 			length = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_length_addr + (i << 2));
 
-			/* Handle the RX interrupt for the slot */
-			liteeth_rx_interrupt(liteeth_priv->netdev, i, length);
+			/* Handle the RX interrupt for the slot (a length beyond the slot is not a frame) */
+			if (length <= liteeth_priv->slot_size)
+				liteeth_rx_interrupt(liteeth_priv->netdev, i, length);
 
 			/* Update the clear mask and work done count */
 			clear_mask |= 1 << i;
@@ -648,7 +660,11 @@ static int liteeth_napi_poll(struct napi_struct *napi, int budget)
 
 	/* If the work done is less than the budget, complete NAPI */
 	if (work_done < budget) {
-		napi_complete_done(napi, work_done);
+		/* A slot reported pending after the read above had its MSI while NAPI was scheduled:
+		 * poll again, else it stays pending (and with all slots pending no MSI comes). */
+		if (napi_complete_done(napi, work_done) &&
+		    litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_slots_addr))
+			napi_schedule(napi);
 	}
 
 	return work_done;
@@ -1349,11 +1365,33 @@ static const struct pci_device_id litepcie_pci_ids[] = {
 MODULE_DEVICE_TABLE(pci, litepcie_pci_ids);
 
 /* PCI driver structure */
+/* PCIe error recovery: detach the interfaces of a device that hit a fatal error instead of letting
+ * them read all ones from it, and report it as disconnected (no reset/resume support). */
+static pci_ers_result_t litepcie_error_detected(struct pci_dev *pdev, pci_channel_state_t state)
+{
+	struct litepcie_device *litepcie_dev = pci_get_drvdata(pdev);
+	int i;
+
+	dev_err(&pdev->dev, "PCIe error detected (channel state %d), detaching\n", state);
+	if (litepcie_dev) {
+		for (i = 0; i < NUM_ETHMACS; i++) {
+			if (litepcie_dev->liteeth_devs[i])
+				netif_device_detach(litepcie_dev->liteeth_devs[i]->netdev);
+		}
+	}
+	return PCI_ERS_RESULT_DISCONNECT;
+}
+
+static const struct pci_error_handlers litepcie_err_handler = {
+	.error_detected = litepcie_error_detected,
+};
+
 static struct pci_driver litepcie_pci_driver = {
-	.name     = LITEPCIE_NAME,
-	.id_table = litepcie_pci_ids,
-	.probe    = litepcie_pci_probe,
-	.remove   = litepcie_pci_remove,
+	.name        = LITEPCIE_NAME,
+	.id_table    = litepcie_pci_ids,
+	.probe       = litepcie_pci_probe,
+	.remove      = litepcie_pci_remove,
+	.err_handler = &litepcie_err_handler,
 };
 
 /* Module initialization function */
