@@ -174,9 +174,9 @@ reset: `ethphy0_reset` resets both SFP ports, `ethphy1_reset` only SFP1. No
 link-down reset: the PCS restarts its RX side when it cannot reach block lock.
 Each PHY has loopback and PRBS31 CSRs (`ethphyN_control`, `ethphyN_status`,
 `ethphyN_rx_prbs_errors`). In near-end PMA loopback, TX and RX polarities that
-differ invert the data (block lock, but PRBS31 errors): the Standard's
-`sfp_polarity` CSR can set them equal; the Mini's are fixed (TX 0, RX 1), so check
-PRBS31 there over a DAC cable between SFP0 and SFP1.
+differ invert the data (block lock, but PRBS31 errors): the `sfp_polarity` CSR
+(there on both baseboards at 5GBASE-R) sets them equal for loopback tests (Mini:
+`rx` 0, then back to 1 for a cable).
 Media: passive DAC cables or multirate modules (10G SFP+ optics with a fixed-rate
 CDR do not pass 5.15625 Gb/s; the NIC has no SFP rate-select control). The PCIe
 Gen2 x1 link (about 3.2 Gb/s of payload, shared by both ports) bounds the host

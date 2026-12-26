@@ -38,8 +38,8 @@ multirate/CDR-less modules (no SFP rate-select control).
 Loopback (PHY control CSR): in near-end PMA loopback (2) the TX polarity inversion applies before
 the serializer and the RX one after it: with different TX/RX polarities the data comes back
 inverted. Block lock (sync headers 01/10) can still be reached while PRBS31 counts errors: set the
-RX polarity (pma.rx_polarity) equal to the TX polarity for loopback tests (Acorn Standard:
-sfp_polarity CSR), or check PRBS31 between two ports over a cable (Acorn Mini: fixed polarities).
+RX polarity (pma.rx_polarity) equal to the TX polarity for loopback tests (Acorn: sfp_polarity
+CSR).
 """
 
 from migen import *

@@ -117,8 +117,8 @@ def test_acorn_platforms_request_the_baseboard_pins():
     (dict(eth_ports="sfp1"),                              ["sfp1"],         "X0Y7", False, ["A7_1000BASEX"]),
     (dict(baseboard="standard"),                          ["sfp0"],         "X0Y5", True,  ["A7_1000BASEX"]),
     (dict(baseboard="standard", sfp_phy="2500basex"),     ["sfp0"],         "X0Y5", True,  ["A7_2500BASEX32"]),
-    (dict(sfp_phy="5gbaser"),                             ["sfp0", "sfp1"], "X0Y7", False, ["A7_5GBASER"]*2),
-    (dict(sfp_phy="5gbaser", eth_ports="sfp1"),           ["sfp1"],         "X0Y7", False, ["A7_5GBASER"]),
+    (dict(sfp_phy="5gbaser"),                             ["sfp0", "sfp1"], "X0Y7", True,  ["A7_5GBASER"]*2),
+    (dict(sfp_phy="5gbaser", eth_ports="sfp1"),           ["sfp1"],         "X0Y7", True,  ["A7_5GBASER"]),
     (dict(baseboard="standard", sfp_phy="5gbaser"),       ["sfp0"],         "X0Y5", True,  ["A7_5GBASER"]),
 ])
 def test_acorn_liteeth_nic_ports(kwargs, ports, loc, polarity_csr, phys):
@@ -144,7 +144,7 @@ print(json.dumps(dict(
     assert r["ports"] == ports and r["phys"] == phys
     assert f"GTPE2_CHANNEL_{loc}" in r["loc"]
     assert r["polarity"] == polarity_csr
-    # Standard: the polarity CSR drives the GTP's RXPOLARITY (Mini: a constant).
+    # Standard (and 5GBASE-R): the polarity CSR drives the GTP's RXPOLARITY (else a constant).
     assert r["pol_csr"] == [polarity_csr]*len(ports)
     # 2500BASE-X/5GBASE-R: the SFP PHYs after the first take its TX clocks.
     if kwargs.get("sfp_phy") in ["2500basex", "5gbaser"]:

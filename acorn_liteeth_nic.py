@@ -159,13 +159,16 @@ class BaseSoC(LiteXWRNICSoC):
 
         # SFP polarity: on the Mini, RX inverted on the Acorn, TX inverted on the Acorn and on the
         # baseboard. On the Standard (untested) the TX pair is swapped on the baseboard and the
-        # Acorn's polarity on that lane is not documented: same default, CSR-adjustable.
+        # Acorn's polarity on that lane is not documented: same default, CSR-adjustable. At 5GBASE-R
+        # the CSR is also there on the Mini, for the GTP loopbacks (RX polarity = TX polarity, see
+        # A7_5GBASER).
         tx_polarity, rx_polarity = 0, 1
-        if baseboard == "standard":
+        with_polarity_csr = (baseboard == "standard") or (sfp_phy == "5gbaser")
+        if with_polarity_csr:
             self.sfp_polarity = CSRStorage(fields=[
                 CSRField("tx", reset=tx_polarity, description="SFP GTP TX polarity inversion."),
                 CSRField("rx", reset=rx_polarity, description="SFP GTP RX polarity inversion."),
-            ], description="SFP polarity (Standard baseboard, not verified on hardware).")
+            ], description="SFP polarity (all SFP ports; Standard baseboard: not verified on hardware).")
         self.ethphys = []
         for n, port in enumerate(eth_ports):
             phy_kwargs = dict(
@@ -192,7 +195,7 @@ class BaseSoC(LiteXWRNICSoC):
             else:
                 self.ethphy1 = ethphy_cls(**phy_kwargs)
             ethphy = getattr(self, f"ethphy{n}")
-            if baseboard == "standard":
+            if with_polarity_csr:
                 if hasattr(ethphy, "gtp_params"):
                     ethphy.gtp_params.update(
                         i_TXPOLARITY = self.sfp_polarity.fields.tx,
