@@ -130,6 +130,23 @@ static const struct ethmac_csr_addresses ethmac_csrs[] = {
 		.sram_reader_level_addr           = CSR_ETHMAC1_SRAM_READER_LEVEL_ADDR,
 	},
 #endif
+#ifdef CSR_ETHMAC2_BASE
+	{   /* ETHMAC2 */
+		.sram_writer_enable_addr          = CSR_ETHMAC2_SRAM_WRITER_ENABLE_ADDR,
+		.sram_writer_pending_slots_addr   = CSR_ETHMAC2_SRAM_WRITER_PENDING_SLOTS_ADDR,
+		.sram_writer_pending_length_addr  = CSR_ETHMAC2_SRAM_WRITER_PENDING_LENGTH_ADDR,
+		.sram_writer_pending_clear_addr   = CSR_ETHMAC2_SRAM_WRITER_PENDING_CLEAR_ADDR,
+		.sram_writer_pcie_host_addrs_addr = CSR_ETHMAC2_SRAM_WRITER_PCIE_HOST_ADDRS_ADDR,
+		.sram_reader_ready_addr           = CSR_ETHMAC2_SRAM_READER_READY_ADDR,
+		.sram_reader_pending_slots_addr   = CSR_ETHMAC2_SRAM_READER_PENDING_SLOTS_ADDR,
+		.sram_reader_pending_clear_addr   = CSR_ETHMAC2_SRAM_READER_PENDING_CLEAR_ADDR,
+		.sram_reader_slot_addr            = CSR_ETHMAC2_SRAM_READER_SLOT_ADDR,
+		.sram_reader_length_addr          = CSR_ETHMAC2_SRAM_READER_LENGTH_ADDR,
+		.sram_reader_pcie_host_addrs_addr = CSR_ETHMAC2_SRAM_READER_PCIE_HOST_ADDRS_ADDR,
+		.sram_reader_start_addr           = CSR_ETHMAC2_SRAM_READER_START_ADDR,
+		.sram_reader_level_addr           = CSR_ETHMAC2_SRAM_READER_LEVEL_ADDR,
+	},
+#endif
 };
 
 /* Define the parameters for each Ethernet MAC */
@@ -152,6 +169,16 @@ static const struct liteeth_params liteeth_params[] = {
 		.rx_interrupt = ETHMAC1_RX_INTERRUPT,
 		.tx_interrupt = ETHMAC1_TX_INTERRUPT,
 		.csrs         = &ethmac_csrs[1],
+	},
+#endif
+#ifdef CSR_ETHMAC2_BASE
+	{   /* ETHMAC2 */
+		.slot_size    = ETHMAC2_SLOT_SIZE,
+		.rx_slots     = ETHMAC2_RX_SLOTS,
+		.tx_slots     = ETHMAC2_TX_SLOTS,
+		.rx_interrupt = ETHMAC2_RX_INTERRUPT,
+		.tx_interrupt = ETHMAC2_TX_INTERRUPT,
+		.csrs         = &ethmac_csrs[2],
 	},
 #endif
 };
