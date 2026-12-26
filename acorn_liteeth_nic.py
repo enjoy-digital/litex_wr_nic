@@ -270,7 +270,7 @@ def main():
     parser.add_argument("--pcie-device-id", default=None, type=lambda v: int(v, 16),
         help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
     parser.add_argument("--eth-rx-slots", default=16, type=int,
-        help="RX slots (2 KB each) per Ethernet port (default: 16; 4 dropped frames at ~650 Mb/s, measured at 1000BASE-X).")
+        help="RX slots (2 KB each) per Ethernet port, 1 to 32 (default: 16; 4 dropped frames at ~650 Mb/s, measured at 1000BASE-X).")
     parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
         help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     add_eth_port_arguments(parser,

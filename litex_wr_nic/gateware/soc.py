@@ -96,6 +96,11 @@ class LiteXWRNICSoC(SoCMini):
 
     def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
         with_ptm=True):
+        # The NIC's SRAM slot logic (pending slots/clear) and the driver are 32-bit: 32 slots at most.
+        for slots in [eth_ntxslots, eth_nrxslots]:
+            if not (1 <= slots <= 32):
+                raise ValueError(f"Ethernet slots: {slots} not supported (1 to 32 per direction).")
+
         # PCIe MSIs.
         # ----------
         pcie_msis = {}

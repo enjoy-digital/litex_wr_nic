@@ -158,6 +158,7 @@ print(json.dumps(dict(
     (dict(eth_ports="rj45"),                            "rj45 is not an Ethernet port of LiteX Acorn Baseboard Mini"),
     (dict(baseboard="standard", eth_ports="sfp1"),      "sfp1 is not an Ethernet port of LiteX Acorn Baseboard"),
     (dict(sfp_phy="10gbaser"),                          "not supported on the Acorn"),
+    (dict(eth_rx_slots=64),                             "64 not supported (1 to 32"),
     (dict(baseboard="max"),                             "unknown Acorn baseboard"),
 ])
 def test_acorn_liteeth_nic_rejects(kwargs, match):
