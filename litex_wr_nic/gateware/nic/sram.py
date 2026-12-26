@@ -172,16 +172,18 @@ class LiteEthMACSRAMWriter(LiteXModule):
                 If(self._pending_clear.re,
                     pending_clear.eq(self._pending_clear.storage),
                 ),
-                If(self.start,
-                    pending_set.eq(1 << self.pcie_slot),
-                ),
             ]
 
             self.sync += self._pending_slots.status.eq((self._pending_slots.status & ~pending_clear) | pending_set)
 
+            # The host slot is latched at the start of the transfer and only reported pending once
+            # the transfer is done: software polling the pending slots must not see a slot whose
+            # data is still being written to host memory (it would read a partial frame).
+            transfer_slot = Signal(slotbits)
             self.irq_fsm = irq_fsm = FSM(reset_state="IDLE")
             irq_fsm.act("IDLE",
                 If(stat_fifo.source.valid & (self.pcie_slot != 0xffffffff),
+                   NextValue(transfer_slot, self.pcie_slot),
                    NextValue(pending_length[self.pcie_slot],stat_fifo.source.length),
                    NextValue(self.pcie_host_addr,pcie_host_addrs[self.pcie_slot]),
                    NextState("TRANSFER")
@@ -193,6 +195,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
             )
             irq_fsm.act("WAIT_TRANSFER",
                 If(self.ready,
+                   pending_set.eq(1 << transfer_slot),
                    self.pcie_irq.eq(1),
                    stat_fifo.source.ready.eq(1),
                    NextState("IDLE")

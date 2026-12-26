@@ -37,6 +37,8 @@ from liteeth.phy.a7_1000basex import A7_1000BASEX
 from litepcie.software import generate_litepcie_software
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
+from litex_wr_nic.eth_ports import (SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy, sfp_index,
+    add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
 
 # CRG ----------------------------------------------------------------------------------------------
@@ -68,8 +70,17 @@ class CRG(LiteXModule):
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
+SPEC_A7_ETH_PORTS = ["sfp0", "sfp1"]
+SPEC_A7_SFP_PHYS  = ["1000basex"]
+
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, **kwargs):
+    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_ports="sfp0",
+        sfp_phy=SFP_PHY_DEFAULT, **kwargs):
+        eth_ports = parse_eth_ports(eth_ports, SPEC_A7_ETH_PORTS, board="the SPEC-A7")
+        check_sfp_phy(sfp_phy, SPEC_A7_SFP_PHYS, board="the SPEC-A7")
+        if len(eth_ports) > 1:
+            raise ValueError("--eth-ports: one SFP port at a time on the SPEC-A7 (sfp0 or sfp1).")
+        sfp = sfp_index(eth_ports[0])
         # Platform ---------------------------------------------------------------------------------
         platform = Platform(variant="xc7a50t")
         platform.name = "spec_a7_liteeth_nic"
@@ -118,10 +129,10 @@ class BaseSoC(LiteXWRNICSoC):
 
         # Ethernet ---------------------------------------------------------------------------------
 
-        self.comb += platform.request("sfp_disable").eq(0)
+        self.comb += platform.request("sfp_disable", sfp).eq(0)
         self.ethphy0 = A7_1000BASEX(
             qpll_channel = self.qpll.get_channel("eth"),
-            data_pads    = self.platform.request("sfp"),
+            data_pads    = self.platform.request("sfp", sfp),
             sys_clk_freq = sys_clk_freq,
             rx_polarity  = 0,
             tx_polarity  = 0,
@@ -154,13 +165,20 @@ def main():
     parser.add_argument("--flash", action="store_true", help="Flash bitstream.")
 
     parser.add_argument("--output-dir", default=None, help="Build directory.")
+    add_eth_port_arguments(parser,
+        ports_help    = "sfp0 (J12) or sfp1, one at a time",
+        default_ports = "sfp0",
+        sfp_phys      = SPEC_A7_SFP_PHYS)
     parser.add_argument("--skip-software-headers", action="store_true",
         help="Do not overwrite the checked-in PCIe software headers.")
     args = parser.parse_args()
 
     # Build SoC.
     # ----------
-    soc = BaseSoC()
+    try:
+        soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
+    except ValueError as e:
+        parser.error(str(e))
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))
