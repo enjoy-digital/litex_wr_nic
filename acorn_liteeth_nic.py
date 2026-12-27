@@ -42,6 +42,8 @@ from litex_wr_nic.acorn_baseboard import (ACORN_BASEBOARDS, ACORN_BASEBOARD_DEFA
 from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
     sfp_index, add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
+from litex_wr_nic.gateware.eth_traffic import (add_traffic_tester, add_traffic_tester_argument,
+    check_traffic_tester)
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -92,7 +94,8 @@ ACORN_SFP_REFCLKS = {
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
         with_rx_header=True, with_events=True, pcie_device_id=None, pcie_msi="msi",
-        baseboard=ACORN_BASEBOARD_DEFAULT, eth_ports=None, sfp_phy=SFP_PHY_DEFAULT, **kwargs):
+        baseboard=ACORN_BASEBOARD_DEFAULT, eth_ports=None, sfp_phy=SFP_PHY_DEFAULT,
+        with_traffic_tester=False, **kwargs):
         bb = acorn_baseboard(baseboard)
         if eth_ports is not None and "rj45" in str(eth_ports).lower() and baseboard == "standard":
             raise ValueError(ACORN_STANDARD_RJ45_ERROR)
@@ -101,6 +104,8 @@ class BaseSoC(LiteXWRNICSoC):
         check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
         ethphy_cls      = ACORN_SFP_PHYS[sfp_phy]
         eth_refclk_freq = ACORN_SFP_REFCLKS[sfp_phy]
+        if with_traffic_tester:
+            check_traffic_tester(ethphy_cls)
 
         # Platform ---------------------------------------------------------------------------------
         platform = acorn_platform(baseboard, variant="cle-215+")
@@ -201,6 +206,8 @@ class BaseSoC(LiteXWRNICSoC):
             else:
                 self.ethphy1 = ethphy_cls(**phy_kwargs)
             ethphy = getattr(self, f"ethphy{n}")
+            if with_traffic_tester:
+                add_traffic_tester(ethphy) # ethphyN_traffic_*.
             if with_polarity_csr:
                 if hasattr(ethphy, "gtp_params"):
                     ethphy.gtp_params.update(
@@ -297,6 +304,7 @@ def main():
         ports_help    = "sfp0, sfp1 (Mini, default sfp0,sfp1) or sfp0 (Standard, default)",
         default_ports = None,
         sfp_phys      = list(ACORN_SFP_PHYS))
+    add_traffic_tester_argument(parser)
     parser.add_argument("--skip-software-headers", action="store_true",
         help="Do not overwrite the checked-in PCIe software headers.")
     args = parser.parse_args()
@@ -307,7 +315,8 @@ def main():
         soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
             with_rx_header=not args.no_rx_header, with_events=not args.no_events,
             pcie_device_id=args.pcie_device_id, pcie_msi=args.pcie_msi,
-            baseboard=args.baseboard, eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
+            baseboard=args.baseboard, eth_ports=args.eth_ports, sfp_phy=args.sfp_phy,
+            with_traffic_tester=args.with_traffic_tester)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")

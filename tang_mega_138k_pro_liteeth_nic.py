@@ -80,6 +80,8 @@ from litepcie.software import generate_litepcie_software_headers
 from litex_wr_nic.eth_ports import (SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy, sfp_index,
     add_eth_port_arguments)
 from litex_wr_nic.gateware.soc import LiteXWRNICSoC
+from litex_wr_nic.gateware.eth_traffic import (add_traffic_tester, add_traffic_tester_argument,
+    check_traffic_tester)
 from litex_wr_nic.gateware.wb_register import WishboneRegister
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
 from litex_wr_nic.gateware.gw5_pcie_pipelining import add_crossbar_pipelining, add_pcie_pipelining
@@ -302,7 +304,7 @@ class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
         with_spi_flash=False, eth_rx_slots=4, eth_tx_slots=4, with_rx_header=True, with_events=False,
-        with_prbs=False):
+        with_prbs=False, with_traffic_tester=False):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -323,6 +325,8 @@ class BaseSoC(LiteXWRNICSoC):
                 "(--eth-ports sfp0,sfp1) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
         if with_prbs and not (sfps and issubclass(sfp_phy_cls, GW5_10GBASER)):
             raise ValueError("--with-prbs: only the 5gbaser and 10gbaser PHYs have a PRBS checker.")
+        if with_traffic_tester:
+            check_traffic_tester(sfp_phy_cls if sfps else None)
         if with_pcie and sfps and pcie_serdes_csr is None:
             raise ValueError("An SFP port with PCIe needs the PCIe SerDes configuration "
                 "(--pcie-serdes-csr) to combine with the SFP lanes'.")
@@ -409,6 +413,8 @@ class BaseSoC(LiteXWRNICSoC):
                     link_down_reset_time = 2.0,
                     **({"with_prbs": True} if with_prbs else {}),
                 )
+                if with_traffic_tester:
+                    add_traffic_tester(ethphy) # ethphyN_traffic_*.
                 if not sfp_baser: # BASE-R: PCS status in ethphyN_status.
                     ethphy.pcs.add_csr(sys_clk_freq)
                 self.add_module(name="ethphy" if nports == 1 else f"ethphy{i}", module=ethphy)
@@ -595,6 +601,7 @@ def main():
         help="Let the design rewrite its SPI flash over UARTBone (for a board in a PCIe slot).")
     parser.add_argument("--with-prbs", action="store_true",
         help="PRBS31 generator and error counter in the 5gbaser/10gbaser PHYs (ethphyN_control/rx_prbs_errors).")
+    add_traffic_tester_argument(parser)
     parser.add_argument("--sys-clk-freq", default=None, type=float,
         help="System clock frequency (default: 50 MHz, 75 MHz with --with-pcie).")
     parser.add_argument("--output-dir", default=None,                        help="Build output directory.")
@@ -620,6 +627,7 @@ def main():
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
             eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
             with_rx_header=not args.no_rx_header, with_events=args.with_events, with_prbs=args.with_prbs,
+            with_traffic_tester=args.with_traffic_tester,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))

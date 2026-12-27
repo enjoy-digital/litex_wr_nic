@@ -50,14 +50,19 @@ PAGE_SIZE    = 256
 # PCIe BAR0 Access ---------------------------------------------------------------------------------
 
 class _BARReg:
-    def __init__(self, bar, addr):
-        self.bar, self.addr = bar, addr
+    """Register of `size` 32-bit words, the most significant one first (as litex_server's client)."""
+    def __init__(self, bar, addr, size=1):
+        self.bar, self.addr, self.size = bar, addr, size
 
     def read(self):
-        return self.bar.words[self.addr//4]
+        value = 0
+        for n in range(self.size):
+            value = (value << 32) | self.bar.words[self.addr//4 + n]
+        return value
 
     def write(self, value):
-        self.bar.words[self.addr//4] = value
+        for n in range(self.size):
+            self.bar.words[self.addr//4 + n] = (value >> 32*(self.size - 1 - n)) & 0xffffffff
 
 class _BARRegs:
     def __init__(self, regs):
@@ -78,7 +83,7 @@ class PCIeBAR:
         constants = {}
         for row in csv.reader(open(csr_csv)):
             if row and row[0] == "csr_register":
-                regs[row[1]] = _BARReg(self, int(row[2], 0))
+                regs[row[1]] = _BARReg(self, int(row[2], 0), int(row[3], 0))
             if row and row[0] == "constant":
                 constants[row[1]] = row[2]
         self.regs      = _BARRegs(regs)

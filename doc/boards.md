@@ -151,6 +151,10 @@ reference (MS5351 PLL1). Both work on both cages next to PCIe (Gowin
 1.9.12.02 SP2); `5gbaser` was not linked with the Acorn yet. See the
 [Tang guide](tang_mega_138k_pro.md#10gbase-r).
 
+`--with-traffic-tester` (both targets, with the 5GBASE-R and 10GBASE-R PHYs) adds a
+frame generator and checker for FPGA to FPGA tests at line rate, without the host:
+see [Ethernet traffic tester](eth_traffic_tester.md).
+
 2500BASE-X on the Acorn (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`)
 uses the GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four
 code-groups per clock and LiteEth's 32-bit PCS, as on the Tang
