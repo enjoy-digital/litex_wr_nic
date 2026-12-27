@@ -135,15 +135,18 @@ One MSI is shared by all the ports: they are all handled by the CPU of this inte
 `acorn_liteeth_nic.py --pcie-msi msi-x` (one vector per port and direction, not verified on hardware).
 A multi-vector MSI needs interrupt remapping (IOMMU) in the host with Linux on x86, MSI-X does not.
 
-Measured on an Acorn Baseboard Mini (PCIe Gen2 x1, two ports at 5GBASE-R with 16 RX and 4 TX slots,
-SFP0 to SFP1 DAC, i7-12700K, Linux 6.8, driver with `ETHMACn_RX_RING`/`ETHMACn_RX_HEADER` support):
+Measured on an Acorn Baseboard Mini (PCIe Gen2 x1, two ports at 5GBASE-R with 16 RX slots, SFP0 to SFP1
+DAC, i7-12700K, Linux 6.8, driver with `ETHMACn_RX_RING`/`ETHMACn_RX_HEADER` support):
 
-| | Datapath before | This datapath |
-|---|---|---|
-| TCP, each way alone | 835 / 873 Mb/s | 991 / 1140 Mb/s |
-| TCP, `gro_flush_timeout` 20000, `napi_defer_hard_irqs` 1 | 968 Mb/s | 1200 / 1220 Mb/s |
-| UDP, 1400 bytes | 903 Mb/s | 1190 Mb/s, 0.03 % loss |
+| | Datapath before | This datapath | With the events |
+|---|---|---|---|
+| TX slots, read requests | 4, 4 | 4, 4 | 16, 8 |
+| TCP, each way alone | 835 / 873 Mb/s | 991 / 1140 Mb/s | 3000 / 2990 Mb/s |
+| TCP, both ways at once | | | 1460 Mb/s each way |
+| TCP, `gro_flush_timeout` 20000, `napi_defer_hard_irqs` 1 | 968 Mb/s | 1200 / 1220 Mb/s | 3090 Mb/s |
+| UDP, 1400 bytes | 903 Mb/s | 1190 Mb/s, 0.03 % loss | 3000 Mb/s, 0.13 % loss at most |
 
-The link is then not the limit: the driver still reads `sram_writer_pending_slots` once per interrupt,
-with about one interrupt per frame, and the 4 TX slots are often all in use. The events (with 16 TX slots
-and 8 read requests) remove both, their rates have not been measured on hardware yet.
+Without the events the link is not the limit: the driver reads `sram_writer_pending_slots` once per interrupt,
+with about one interrupt per frame, and the 4 TX slots are often all in use. With them it is close to the
+3.03 Gb/s of the simulation. Two ports joined by a cable share the PCIe link: each frame crosses it twice, once
+in each direction, hence half of the rate each way when both ways are used at once.
