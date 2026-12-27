@@ -40,7 +40,7 @@ from litex_wr_nic.gateware.gw5_q1_2500_config import serdes_2500_csr
 from litex_wr_nic.gateware.gw5_q1_10g_config import (serdes_baser_csr, serdes_baser_generated,
     serdes_baser_toml)
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
-from litex_wr_nic.gateware.mac_pipelining import (PipelinedPacketDropFIFO,
+from litex_wr_nic.gateware.mac_pipelining import (PipelinedPacketFIFO,
     add_mac_pipelining, add_resynchronized_domain, replace_logic)
 from litex_wr_nic.gateware.nic.sram import LiteEthMACSRAMWriter
 
@@ -70,14 +70,24 @@ def test_configuration_changes_to_the_generated_writes():
     generated, used = _writes(serdes_baser_generated()), _writes(serdes_baser_csr())
     # The Q0 write the tested PCIe images do not have is dropped, the rest stays in order.
     generated.remove((0x808708, 0x101))
+    # Lane 1's own RX couple mode register is also written, as lane 0's.
+    assert used.count((0x9083dc, 0x31)) == used.count((0x9082dc, 0x31)) == 1
+    used.remove((0x9083dc, 0x31))
+    # Manual CTLE on lane 1 only.
+    for write in [(0x9083d0, 0x99991), (0x9083d4, 0x77771), (0x9005a2, 0x10000)]:
+        assert used.count(write) == 1
+        used.remove(write)
     assert len(generated) == len(used)
     changes = [(g, u) for g, u in zip(generated, used) if g != u]
-    # CDR VCO bias 14 on both lanes (LiteEth's override).
-    assert changes == [((r, 0xd1), (r, 0x7d)) for r in (0x90025c, 0x90045c)]
+    # CDR VCO bias 14 on both lanes (LiteEth's override), CTLE mode of lane 1.
+    assert sorted(changes) == [((0x90025c, 0xd1), (0x90025c, 0x7d)), ((0x90045c, 0xd1), (0x90045c, 0x7d)),
+        ((0x9005a7, 0), (0x9005a7, 0x60000000))]
     # 5 Gb/s: the generator's bias.
     generated = _writes(serdes_baser_generated(5.15625e9))
     generated.remove((0x808708, 0x101))
-    assert _writes(serdes_baser_csr(5.15625e9)) == generated
+    used = _writes(serdes_baser_csr(5.15625e9))
+    used.remove((0x9083dc, 0x31))
+    assert used == generated
 
 
 @pytest.mark.parametrize("linerate", [10.3125e9, 5.15625e9])
@@ -99,6 +109,8 @@ def test_lanes_match_liteeth_single_lane_configurations():
             (0x908200 + 0x100*lane, 0x100), (0x900200 + 0x200*lane, 0x200)]
         regs = [r for r in single if any(base <= r < base + size for base, size in ranges)]
         assert len(regs) > 80
+        if lane == 1:
+            regs.remove(0x9005a7) # Manual CTLE.
         for reg in regs:
             assert dual[reg] == single[reg], hex(reg)
 
@@ -158,7 +170,9 @@ def _phy(cls=GW5_10GBASER, delay=0, **kwargs):
     phy   = cls(sipeed_tang_mega_138k_pro.Platform(), lane=1, with_csr=False, **kwargs)
     lane  = phy.serdes
     words = Signal(128)
-    phy.sync.eth_tx += words.eq(Cat(words[64:], *[lane.tx_data[10*n:10*n + 8] for n in range(8)]))
+    phy.line_errors = Signal(64) # Bits to flip in the word sent.
+    phy.sync.eth_tx += words.eq(Cat(words[64:],
+        Cat(*[lane.tx_data[10*n:10*n + 8] for n in range(8)]) ^ phy.line_errors))
     rx_word = words[64 - delay:128 - delay]
     phy.comb += [
         lane.rx_data.eq(Cat(*[Cat(rx_word[8*n:8*(n + 1)], Constant(0, 2)) for n in range(8)])),
@@ -186,7 +200,7 @@ def test_mac_and_phy_with_a_sys_clock_slower_than_the_line(delay):
     phy = _phy(delay=delay)
     dut = LiteEthMACCore(phy, dw=64, with_sys_datapath=True, rx_cdc_depth=phy.mac_rx_cdc_depth,
         rx_cdc_buffered=True, sys_clk_freq=75e6)
-    add_mac_pipelining(dut)
+    add_mac_pipelining(dut, rx_cdc_depth=GW5_10GBASER.mac_rx_cdc_depth)
     dut.submodules.phy = phy
     dut.clock_domains.cd_sys = ClockDomain()
     frames   = [_frame(n, length) for n, length in enumerate([1514, 1514, 1514, 60, 61, 1513, 64, 1514])]
@@ -246,13 +260,16 @@ def test_line_rate_bursts(nframes, lossless):
     phy = _LinePHY()
     dut = LiteEthMACCore(phy, dw=64, with_sys_datapath=True,
         rx_cdc_depth=GW5_10GBASER.mac_rx_cdc_depth, rx_cdc_buffered=True, sys_clk_freq=75e6)
-    add_mac_pipelining(dut)
+    add_mac_pipelining(dut, rx_cdc_depth=GW5_10GBASER.mac_rx_cdc_depth)
     dut.submodules.phy = phy
     dut.clock_domains.cd_sys = ClockDomain()
-    writer = LiteEthMACSRAMWriter(64, 256, nslots=32)
+    writer = LiteEthMACSRAMWriter(256, nslots=32)
     dut.submodules.writer = writer
-    dut.specials += writer.mems
-    dut.comb += dut.source.connect(writer.sink)
+    dut.comb += [
+        dut.source.connect(writer.sink),
+        writer.desc.ready.eq(1),   # PCIe DMA that takes everything.
+        writer.source.ready.eq(1),
+    ]
     frames   = [_frame(n, 1514 - n) for n in range(nframes)]
     received = []
     lengths  = []
@@ -261,12 +278,22 @@ def test_line_rate_bursts(nframes, lossless):
     @passive
     def slots():
         yield writer._enable.storage.eq(1)
-        yield writer.ready.eq(1)
         yield writer._pending_clear.storage.eq(2**32 - 1)
         yield writer._pending_clear.re.eq(1)
         while True:
             if (yield writer.stat_fifo.source.valid) and (yield writer.stat_fifo.source.ready):
                 lengths.append((yield writer.stat_fifo.source.length))
+            yield
+
+    @passive
+    def dma():
+        while True:
+            if (yield writer.busy_fifo.source.valid):
+                yield writer.done.eq(1)
+                yield
+                yield writer.done.eq(0)
+                yield
+                yield
             yield
 
     def line():
@@ -280,13 +307,41 @@ def test_line_rate_bursts(nframes, lossless):
         errors["drops"]    = (yield dut.rx_datapath.drops.status)
         errors["slots"]    = (yield writer._errors.status)
 
-    run_simulation(dut, {"sys": [slots(), _receive(dut.source, received)], "eth_rx": [line()]},
+    run_simulation(dut, {"sys": [slots(), dma(), _receive(dut.source, received)], "eth_rx": [line()]},
         clocks=CLOCKS)
     assert lengths == [len(f) for f in received]
     kept = [frames.index(f) for f in received]
     assert kept == sorted(kept)
     assert errors == {"crc": 0, "preamble": 0, "slots": 0, "drops": nframes - len(kept)}
     assert (len(kept) == nframes) if lossless else (10 <= len(kept) < nframes)
+
+
+def test_prbs31_errors():
+    """PRBS31 over the looped back line: no error, then 3 counts per flipped bit."""
+    phy = _phy(with_prbs=True)
+    dut = Module()
+    dut.submodules.phy = phy
+    dut.clock_domains.cd_sys = ClockDomain()
+    counts = []
+
+    def flip(bits):
+        yield phy.line_errors.eq(bits)
+        yield
+        yield phy.line_errors.eq(0)
+
+    def generator():
+        yield phy.tx_prbs31_enable.eq(1)
+        for _ in range(200):
+            yield
+        yield phy.rx_prbs31_enable.eq(1)
+        for bits in (0, 1 << 5, (1 << 40) | (1 << 3), 0b111):
+            yield from flip(bits)
+            for _ in range(200):
+                yield
+            counts.append((yield phy.rx_prbs_errors))
+
+    run_simulation(dut, {"eth_tx": generator()}, clocks=CLOCKS)
+    assert counts == [0, 3, 9, 18]
 
 
 def test_link_down_without_a_recovered_clock():
@@ -433,7 +488,7 @@ def test_packet_drop_fifo(seed):
     prng   = random.Random(seed)
     layout = eth_phy_description(64)
     dut    = PacketDropFIFO(layout, payload_depth=64)
-    replace_logic(dut, PipelinedPacketDropFIFO(dut, payload_depth=64))
+    replace_logic(dut, PipelinedPacketFIFO(dut, payload_depth=64))
     packets  = [[prng.getrandbits(64) for _ in range(prng.choice([1, 2, 3, 20, 59, 60, 63, 64, 80]))] for _ in range(300)]
     received = []
     drops    = [0]

@@ -20,11 +20,18 @@ The same generator reproduces LiteEth's single-lane configurations exactly. Lite
 1.9.12.04 for the build too (its doc/gw5_10gbaser.md); with this configuration, 1.9.12.02 SP2 puts the
 same SerDes records in the bitstream.
 
-serdes_baser_csr() gives the writes to use, with two changes:
+serdes_baser_csr() gives the writes to use, with four changes:
 - CDR VCO bias at 10.3125 Gb/s: 14 as in Gowin's 10G Ethernet IP, not the generator's 8, which does
   not lock (LiteEth's _cdr_vco_bias, for both lanes).
 - No write to Q0's 0x808708 (q0.temp_param): Q0 is the PCIe quad, and the configurations tested with
   PCIe (1000BASE-X, 2500BASE-X) do not write it. Q0 so gets exactly the same writes as with them.
+- RX couple mode of lane 1: the generator (1.9.12.02 and 1.9.12.04) writes lane 0's 0x9082dc, but for
+  lane 1 it writes 0x9084dc, which is lane 2's (the lanes are 0x100 apart in this block, as in the
+  generator's own CDR and CTLE writes: 0x9082b8/0x9083b8, 0x9083d0). Lane 1 (SFP1) kept its reset
+  value: its own register is also written, so both lanes have the same receiver settings.
+- CTLE of lane 1 at 10.3125 Gb/s: manual, boost 9 and attenuation 7, instead of automatic. With a SFP0-SFP1
+  DAC cable, SFP1 had 11 frames per million with a CRC error with the automatic one, none with this one
+  (one board). Boost 8 to 10 was the usable range; SFP0 has no errors with the automatic one.
 """
 
 from liteeth.phy.serial.baser.pma.gw5_config import _cdr_vco_bias
@@ -42,6 +49,13 @@ _serdes_5g_changes = {
 }
 
 _q0_temp_param = "upar_write_driver(0x808708,0x00000101) # q0.temp_param\n"
+
+_ln1_couple_mode_generated = "upar_write_driver(0x9084dc,0x00000031) # q1.ln1.cfg_rx_couple_mode\n"
+_ln1_couple_mode           = "upar_write_driver(0x9083dc,0x00000031) # q1.ln1.cfg_rx_couple_mode (lane 1's register)\n"
+
+# Manual CTLE of lane 1 (10.3125 Gb/s): boost 9, attenuation 7, manual mode.
+_ln1_ctle_10g = [(0x9083d0, 0x00099991), (0x9083d4, 0x00077771), (0x9005a2, 0x00010000)] # Added.
+_ln1_ctle_mode_10g = (0x9005a7, 0x00000000, 0x60000000) # The generator's (automatic), manual.
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -79,11 +93,19 @@ def serdes_baser_csr(linerate=10.3125e9):
     """The configuration to use for both Q1 lanes (see the module description)."""
     csr = serdes_baser_generated(linerate)
     if linerate == 10.3125e9:
-        # At 5.15625 Gb/s the CDR VCO runs at half the rate: the generator's bias is kept (untested).
+        # At 5.15625 Gb/s the CDR VCO runs at half the rate: the generator's bias is kept (tested).
         for address, old, new in _cdr_vco_bias.values():
             csr = _replace_write(csr, address, old, new)
-    assert csr.count(_q0_temp_param) == 1
-    return csr.replace(_q0_temp_param, "")
+    for write in (_q0_temp_param, _ln1_couple_mode_generated):
+        assert csr.count(write) == 1
+    csr = csr.replace(_q0_temp_param, "")
+    ln1 = _ln1_couple_mode
+    if linerate == 10.3125e9:
+        csr = _replace_write(csr, *_ln1_ctle_mode_10g)
+        for address, value in _ln1_ctle_10g:
+            assert f"0x{address:06x}" not in csr
+            ln1 += f"upar_write_driver(0x{address:06x},0x{value:08X}) # q1.ln1 manual CTLE\n"
+    return csr.replace(_ln1_couple_mode_generated, _ln1_couple_mode_generated + ln1)
 
 # SerDes Configuration (10.3125 Gb/s, Gowin 1.9.12.04) ---------------------------------------------
 

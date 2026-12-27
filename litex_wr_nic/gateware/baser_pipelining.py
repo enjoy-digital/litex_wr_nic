@@ -305,6 +305,109 @@ class XGMIIFastRX(LiteXModule):
             If(source.last, NextState("IDLE"))
         )
 
+# PRBS31 -------------------------------------------------------------------------------------------
+
+class PRBS31ErrorCount(LiteXModule):
+    """Number of errors in the last block (a few blocks later), from an adder tree with registers."""
+    def __init__(self, errors, enable, count):
+        # 3 flags per 2-bit sum, then pairs of sums.
+        flags = Signal(len(errors), reset_less=True)
+        self.sync += flags.eq(errors & Replicate(enable, len(errors)))
+        sums = [Reduce("ADD", list(flags[n:n + 3])) for n in range(0, len(flags), 3)]
+        bits = 2
+        while True:
+            regs = [Signal(bits, reset_less=True) for _ in sums]
+            self.sync += [reg.eq(s) for reg, s in zip(regs, sums)]
+            if len(regs) == 1:
+                break
+            sums  = [Reduce("ADD", regs[n:n + 2]) for n in range(0, len(regs), 2)]
+            bits += 1
+        self.comb += count.eq(regs[0])
+
+def add_prbs_pipelining(pcs):
+    """PRBS31 generator and checker of a LiteEth PCS: no gate on the clock enables of their states, which
+    also run when they are not used, and PRBS31ErrorCount."""
+    for prbs31 in (pcs.tx.interface.prbs31, pcs.rx.interface.prbs31):
+        statements = prbs31._fragment.sync["sys"]
+        gated,     = statements
+        assert isinstance(gated, If) and gated.cond is prbs31.enable and not gated.f
+        statements[:] = gated.t
+    interface = pcs.rx.interface
+    assign,   = [s for s in interface._fragment.comb if isinstance(s, _Assign) and s.l is interface.rx_error_count]
+    interface._fragment.comb.remove(assign)
+    interface.submodules += PRBS31ErrorCount(interface.prbs31.data_out, interface.cfg_rx_prbs31_enable,
+        interface.rx_error_count)
+
+# Gearboxes ----------------------------------------------------------------------------------------
+
+class FastTXGearbox(LiteXModule):
+    """LiteEth's GW5BASERTXGearbox for 161 MHz on GW5: same behavior, but the shift of the window is
+    enabled by copies of ce (always equal to offset > 4), instead of a compare on the offset.
+
+    ces: more copies of ce, for the logic before the gearbox."""
+    def __init__(self, gearbox, ncopies=1):
+        ce      = gearbox.ce
+        self.ces = ces = Signal(ncopies)
+        ces.attr.add(("syn_preserve", 1))
+        loads   = Signal(4) # Copies of ce.
+        loads.attr.add(("syn_preserve", 1))
+        window  = Signal(132)
+        shifted = Cat(window[66:], *[gearbox.header[1 - n] for n in range(2)],
+            *[gearbox.data[63 - n] for n in range(64)])
+        offset  = Signal(7)
+        ce_next = Signal()
+        coarse  = Signal(64 + 7)
+        fine    = Signal(3)
+        padded  = Cat(window, Constant(0, 4))
+        self.comb += ce_next.eq(~ce | (offset > 6))
+        self.sync += [
+            ce.eq(ce_next),
+            loads.eq(Replicate(ce_next, len(loads))),
+            ces.eq(Replicate(ce_next, len(ces))),
+            If(ce, offset.eq(offset - 2)).Else(offset[6].eq(1)), # + 64.
+            [If(loads[n], window[33*n:33*(n + 1)].eq(shifted[33*n:33*(n + 1)])) for n in range(4)],
+            Case(offset[3:], {n: coarse.eq(padded[8*n:8*n + 71]) for n in range(9)}),
+            fine.eq(offset[:3]),
+            Case(fine, {n: gearbox.output.eq(coarse[n:n + 64]) for n in range(8)}),
+        ]
+
+class FastRXGearbox(LiteXModule):
+    """LiteEth's GW5BASERRXGearbox for 161 MHz on GW5: same behavior, with one small adder on the
+    offset instead of two and a multiplexer.
+
+    ces: more copies of ce, for the logic after the gearbox."""
+    def __init__(self, gearbox, ncopies=1):
+        self.ces = ces = Signal(ncopies)
+        ces.attr.add(("syn_preserve", 1))
+        valid   = gearbox.input_valid
+        window  = Signal(192)
+        offset  = Signal(7)
+        output  = Signal()
+        slip    = Signal()
+        coarse  = Signal(66 + 7)
+        fine    = Signal(3)
+        valid_d = Signal()
+        block   = Signal(66)
+        self.comb += [
+            output.eq(~offset[6]), # offset < 64.
+            Cat(*[gearbox.header[1 - n] for n in range(2)]).eq(block[:2]),
+            Cat(*[gearbox.data[63 - n]  for n in range(64)]).eq(block[2:]),
+        ]
+        self.sync += [
+            slip.eq((slip | gearbox.slip) & ~valid),
+            If(valid,
+                window.eq(Cat(window[64:], gearbox.input)),
+                # + 2 with a block, - 64 without.
+                offset.eq(offset[:6] + Cat(slip | gearbox.slip, output)),
+                Case(offset[3:6], {n: coarse.eq(window[8*n:8*n + 73]) for n in range(8)}),
+            ),
+            fine.eq(offset[:3]),
+            valid_d.eq(valid & output),
+            Case(fine, {n: block.eq(coarse[n:n + 66]) for n in range(8)}),
+            gearbox.ce.eq(valid_d),
+            ces.eq(Replicate(valid_d, len(ces))),
+        ]
+
 # BASE-R Pipelining --------------------------------------------------------------------------------
 
 def add_baser_pipelining(phy):
@@ -345,6 +448,21 @@ def add_baser_pipelining(phy):
         rx.xgmii_rxd.eq(rxd),
         rx.xgmii_rxc.eq(rxc),
     )
+
+    # Gearboxes.
+    tx_gearbox = FastTXGearbox(pma.tx_gearbox, ncopies=2)
+    rx_gearbox = FastRXGearbox(pma.rx_gearbox, ncopies=2)
+    replace_logic(pma.tx_gearbox, tx_gearbox)
+    replace_logic(pma.rx_gearbox, rx_gearbox)
+    # A copy of the block enables for each large user.
+    for ce, copy in [(pcs.ce_eth_tx, tx_gearbox.ces[0]), (phy.xgmii_tx.ce, tx_gearbox.ces[1]),
+                     (pcs.ce_eth_rx, rx_gearbox.ces[0]), (phy.xgmii_rx.ce, rx_gearbox.ces[1])]:
+        assign, = [s for s in phy._fragment.comb if isinstance(s, _Assign) and s.l is ce]
+        phy._fragment.comb.remove(assign)
+        phy.comb += ce.eq(copy)
+
+    if phy.with_prbs:
+        add_prbs_pipelining(pcs)
 
     # Register the slip requests to the receive gearbox (the block sync waits after them).
     slip = pma.rx_gearbox.slip

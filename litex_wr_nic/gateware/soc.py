@@ -20,7 +20,10 @@ from litescope import LiteScopeAnalyzer
 
 from litepcie.frontend.ptm  import PTMCapabilities, PTMRequester
 
-from litex_wr_nic.gateware.nic.mac import LiteEthPCIeMAC
+from litex_wr_nic.gateware.nic.mac     import LiteEthPCIeMAC
+from litex_wr_nic.gateware.wb_register import (CSRInterconnectRegister, PipelinedWishbone2CSR,
+    WishboneRegister)
+from litex_wr_nic.gateware.mac_pipelining import replace_logic
 
 from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 
@@ -68,6 +71,24 @@ class LiteXWRNICSoC(SoCMini):
         "ethmac1"  : 0x0004_0000,
         "ethmac2"  : 0x0006_0000,
     }
+    # Register the CSR accesses in both directions (slow fabrics, 2 more cycles per access): each CSR
+    # bank has its own copy of the bus, and the read data does not go straight to the bus masters.
+    with_csr_register = False
+
+    # Add CSR Bridge -------------------------------------------------------------------------------
+    def add_csr_bridge(self, name="csr", origin=None, with_register=False):
+        SoCMini.add_csr_bridge(self, name=name, origin=origin,
+            with_register=with_register or self.with_csr_register)
+        if self.with_csr_register:
+            bridge = getattr(self, f"{name}_bridge")
+            replace_logic(bridge, PipelinedWishbone2CSR(bridge.wishbone, bridge.csr))
+
+    def _finalize_csr(self):
+        SoCMini._finalize_csr(self)
+        if self.with_csr_register:
+            replace_logic(self.csr_interconnect, CSRInterconnectRegister(
+                masters = list(self.csr.masters.values()),
+                slaves  = self.csr_bankarray.get_buses()))
 
     # Add White Rabbit Core ------------------------------------------------------------------------
     def add_wr_core(self, *args, **kwargs):
@@ -191,7 +212,7 @@ class LiteXWRNICSoC(SoCMini):
         if getattr(phy, "mac_pipelining", False):
             from litex_wr_nic.gateware.mac_pipelining import (add_mac_pipelining,
                 add_resynchronized_domain)
-            add_mac_pipelining(ethmac.core)
+            add_mac_pipelining(ethmac.core, rx_cdc_depth=getattr(phy, "mac_rx_cdc_depth", 32))
             for cd in cds:
                 add_resynchronized_domain(self, f"{name}_{cd}", getattr(phy, f"cd_{cd}"))
                 cds[cd] = f"{name}_{cd}"

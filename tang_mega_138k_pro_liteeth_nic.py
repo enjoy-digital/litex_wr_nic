@@ -41,15 +41,16 @@ SFP0/SFP1 link up. `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1 --with-pci
 cages at 2500BASE-X (gw5_2500basex.py), `--sfp-phy 10gbaser` or `5gbaser` at 10GBASE-R/5GBASE-R
 (gw5_10gbaser.py), from the dock's second reference clock (MS5351 PLL1, 125 MHz on Q1 REFCLK0);
 ethphyN_status then gives the PCS block lock and link, ethphyN_serdes_status the PLL/CDR locks.
-`5gbaser` does not meet timing yet: it only builds with --allow-timing-violations. `rj45` after SFP
-ports (PCIe only) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both SFP cages),
+`rj45` after SFP ports (PCIe only) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both SFP cages),
 its receive clock in rj45_rx_clk_freq.
 
---build fails when the place and route timing report has setup or hold violations: such an image can
+--build fails when the place and route timing report has violations: such an image can
 lose PCIe and UARTBone, and so the ways to rewrite the flash of a board in a slot.
 """
 
 import argparse
+import glob
+import math
 import os
 import re
 
@@ -79,7 +80,9 @@ from litepcie.software import generate_litepcie_software_headers
 from litex_wr_nic.eth_ports import (SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy, sfp_index,
     add_eth_port_arguments)
 from litex_wr_nic.gateware.soc import LiteXWRNICSoC
+from litex_wr_nic.gateware.wb_register import WishboneRegister
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
+from litex_wr_nic.gateware.gw5_pcie_pipelining import add_crossbar_pipelining, add_pcie_pipelining
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
 from litex_wr_nic.gateware.gw5_q1_2500_config import serdes_2500_csr
 from litex_wr_nic.gateware.gw5_q1_10g_config import serdes_baser_csr
@@ -111,18 +114,93 @@ def combine_serdes_csr(pcie_csr, lane_csr):
         lines.append(f"upar_write_driver({a},{v})")
     return "\n".join(lines) + "\n"
 
-# Timing Check -------------------------------------------------------------------------------------
+# Timing -------------------------------------------------------------------------------------------
 
-def check_timing(output_dir):
-    """Raise a ValueError if Gowin's timing report has setup or hold violations (Gowin does not fail)."""
+def tighten_clocks(toolchain, margin):
+    """Constrain the clocks declared so far `margin` % faster than they run: Gowin's place and route
+    stops as soon as the constraints are met, with no margin left."""
+    for constraint in toolchain.clocks.values():
+        constraint[0] = math.floor(constraint[0]/(1 + margin/100)*1e3)/1e3
+    toolchain.generated_clocks[:] = [(clk, source, divide_by*1000, multiply_by*round(1000 + 10*margin), name, pin)
+        for clk, source, divide_by, multiply_by, name, pin in toolchain.generated_clocks]
+
+def constrained_clocks(output_dir):
+    """Frequency in MHz of each clock in the timing constraints (.sdc) given to Gowin."""
+    clocks, objects = {}, {} # By clock name; by port or net (the sources of the generated clocks).
+    for sdc in glob.glob(os.path.join(output_dir, "gateware", "*.sdc")):
+        with open(sdc) as f:
+            for line in f:
+                if not line.startswith("create_"):
+                    continue
+                base      = re.match(r"create_clock -name (\S+) -period ([\d.]+) \[get_\w+ \{(\S+)\}\]", line)
+                generated = re.match(r"create_generated_clock -name (\S+) -source \[get_\w+ \{(\S+)\}\] "
+                    r"-divide_by (\d+) -multiply_by (\d+) \[get_\w+ \{(\S+)\}\]", line)
+                if base:
+                    name, period, obj = base.groups()
+                    freq = 1e3/float(period)
+                elif generated and generated[2] in objects:
+                    name, source, divide_by, multiply_by, obj = generated.groups()
+                    freq = objects[source]*int(multiply_by)/int(divide_by)
+                else:
+                    raise ValueError(f"Clock constraint not understood in {sdc}: {line.strip()}")
+                clocks[name] = objects[obj] = freq
+    if not clocks:
+        raise ValueError(f"No clock constraint found in {os.path.join(output_dir, 'gateware')}.")
+    return clocks
+
+def check_timing(output_dir, margin=0):
+    """Raise a ValueError if Gowin's timing report has violations (Gowin does not fail), or does not tell.
+
+    Each clock of the timing constraints has to be in the report, with its constraint and the frequency
+    reached: without a constraint, the paths of a clock are not checked and no violation is listed.
+
+    With clocks constrained `margin` % faster (tighten_clocks), setup violations inside a clock are
+    accepted when all the clocks still reach their real frequency."""
     report = os.path.join(output_dir, "gateware", "impl", "pnr", "project_tr_content.html")
     with open(report, errors="replace") as f:
-        violated = dict(re.findall(r"Numbers of (Setup|Hold) Violated Endpoints</td>\s*<td>(\d+)</td>", f.read()))
+        content = f.read()
+    violated = dict(re.findall(r"Numbers of (Setup|Hold) Violated Endpoints</td>\s*<td>(\d+)</td>", content))
     if set(violated) != {"Setup", "Hold"}:
         raise ValueError(f"No setup/hold summary in {report}.")
-    if any(int(n) for n in violated.values()):
-        raise ValueError(f"Timing not met: {violated['Setup']} setup and {violated['Hold']} hold violated "
-            f"endpoints, do not flash this image (see {report}; try another place_option).")
+    violated = {name: int(n) for name, n in violated.items()}
+    clocks   = re.findall(r"<td>([^<>]+)</td>\s*<td>(\d+\.\d+)\(MHz\)</td>\s*<td[^>]*>(\d+\.\d+)\(MHz\)</td>", content)
+    slow     = [name for name, constraint, fmax in clocks if float(fmax) < float(constraint)/(1 + margin/100)]
+
+    # Worst paths of a table, one per endpoint: (slack, from clock, to clock).
+    def paths(name):
+        table = re.search(rf">{name} Paths Table<.*?</table>", content, re.DOTALL)
+        return [(float(slack), a, b) for slack, a, b in re.findall(
+            r"<td[^>]*>(-?\d+\.\d+)</td>\s*<td>[^<]*</td>\s*<td>[^<]*</td>\s*"
+            r"<td>([^<:]+):\[\w\]</td>\s*<td>([^<:]+):\[\w\]</td>", table.group(0) if table else "")]
+
+    errors   = []
+    reported = {name: float(constraint) for name, constraint, _ in clocks}
+    for name, freq in constrained_clocks(output_dir).items():
+        if name not in reported:
+            errors.append(f"no frequency reported for {name}")
+        elif abs(reported[name]/freq - 1) > 1e-3: # Periods are rounded to 1 ps.
+            errors.append(f"{name} constrained to {reported[name]} MHz instead of {freq:.3f} MHz")
+    if violated["Hold"] or (violated["Setup"] and (slow or not clocks or not margin)):
+        errors.append(f"{violated['Setup']} setup and {violated['Hold']} hold violated endpoints")
+    elif violated["Setup"]:
+        # The frequency summary does not cover the paths between two clocks: check them in the table.
+        setup = [(a, b) for slack, a, b in paths("Setup") if slack < 0]
+        if any(a != b for a, b in setup):
+            errors.append("setup violated between two clocks")
+        if len(setup) < violated["Setup"]:
+            errors.append(f"only {len(setup)} of the {violated['Setup']} setup violated endpoints listed, "
+                "the others can be between two clocks")
+    for name in ("Recovery", "Removal"): # Asynchronous resets, not in the summaries.
+        slacks = [slack for slack, _, _ in paths(name)]
+        if not slacks:
+            errors.append(f"no {name.lower()} path in the report")
+        elif min(slacks) < 0:
+            errors.append(f"{name.lower()} violated ({min(slacks)} ns)")
+    if errors:
+        raise ValueError(f"Timing not met: {'; '.join(errors)}. Do not flash this image "
+            f"(see {report}; try another --place-option or --timing-margin).")
+    for name, constraint, fmax in clocks:
+        print(f"{name:20s} {float(fmax):7.2f} MHz, constraint {float(constraint):7.2f} MHz")
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -216,13 +294,15 @@ TANG_SFP_PHYS  = {
     "5gbaser"   : (GW5_5GBASER,   True,  "5GBASE-R"),
     "10gbaser"  : (GW5_10GBASER,  True,  "10GBASE-R"),
 }
-# Line standards that have not met timing in any build yet.
-TANG_SFP_PHYS_NO_TIMING = ["5gbaser"]
+# Default --timing-margin (%), for the line standards built with one.
+TANG_TIMING_MARGINS = {"5gbaser": 6, "10gbaser": 4}
 
 class BaseSoC(LiteXWRNICSoC):
+    with_csr_register = True
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False, eth_rx_slots=4, with_rx_header=True, with_events=False):
+        with_spi_flash=False, eth_rx_slots=4, eth_tx_slots=4, with_rx_header=True, with_events=False,
+        with_prbs=False):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -241,6 +321,8 @@ class BaseSoC(LiteXWRNICSoC):
         if sfp_both and (sfps != [0, 1] or not with_pcie):
             raise ValueError(f"--sfp-phy {sfp_phy} is only supported on both SFP cages "
                 "(--eth-ports sfp0,sfp1) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
+        if with_prbs and not (sfps and issubclass(sfp_phy_cls, GW5_10GBASER)):
+            raise ValueError("--with-prbs: only the 5gbaser and 10gbaser PHYs have a PRBS checker.")
         if with_pcie and sfps and pcie_serdes_csr is None:
             raise ValueError("An SFP port with PCIe needs the PCIe SerDes configuration "
                 "(--pcie-serdes-csr) to combine with the SFP lanes'.")
@@ -292,7 +374,8 @@ class BaseSoC(LiteXWRNICSoC):
                 device=platform.device, default_divisor=2, rate="1:1")
             self.spiflash_mmap = LiteSPI(self.spiflash_phy, mmap_endianness="big",
                 with_master=True, with_mmap_write="csr")
-            self.bus.add_slave("spiflash", self.spiflash_mmap.bus,
+            self.spiflash_register = WishboneRegister(self.spiflash_mmap.bus)
+            self.bus.add_slave("spiflash", self.spiflash_register.master,
                 SoCRegion(origin=0x4000_0000, size=0x100_0000, cached=False))
 
             # Reload from flash without the SoM RESET key (see FPGAReload).
@@ -324,6 +407,7 @@ class BaseSoC(LiteXWRNICSoC):
                 ethphy = sfp_phy_cls(platform, lane=n,
                     sys_clk_freq         = sys_clk_freq,
                     link_down_reset_time = 2.0,
+                    **({"with_prbs": True} if with_prbs else {}),
                 )
                 if not sfp_baser: # BASE-R: PCS status in ethphyN_status.
                     ethphy.pcs.add_csr(sys_clk_freq)
@@ -362,10 +446,15 @@ class BaseSoC(LiteXWRNICSoC):
                 cd         = "sys",
                 bar0_size  = 0x100000,
             )
+            if sfp_baser:
+                add_pcie_pipelining(self.pcie_phy)
             # PERST# has no pull-up on the dock: standalone it would float and hold the NIC in reset.
             platform.toolchain.additional_cst_commands.append('IO_PORT "pcie_rst_n" PULL_MODE=UP;')
             self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, with_ptm=False,
-                eth_nrxslots=eth_rx_slots, with_rx_header=with_rx_header, with_events=with_events)
+                eth_nrxslots=eth_rx_slots, eth_ntxslots=eth_tx_slots,
+                with_rx_header=with_rx_header, with_events=with_events)
+            if sfp_baser:
+                add_crossbar_pipelining(self.pcie_endpoint.crossbar)
             # The GW5 SerDes needs a configuration (csr) for its PCIe quad; the LitePCIe IP has
             # none yet, so it is given here. serdesRetiming relaxes the hard-block paths.
             platform.toolchain.options["serdesRetiming"] = 1
@@ -383,6 +472,9 @@ class BaseSoC(LiteXWRNICSoC):
                         assert len(quads) == 1
                         serdes._fragment.specials.remove(quads[0])
                     self.pcie_phy.add_q1_lane(n, serdes)
+                if sfp_baser:
+                    # Run time access to the lanes' SerDes registers (tools/tang_serdes.py).
+                    self.serdes_drp = self.pcie_phy.add_q1_drp()
                 # Replace the lane-only configurations written by LiteEth with the combined one
                 # (both lanes: the two-lane configuration, see gw5_q1_dual_config.py).
                 lane_csrs = []
@@ -495,32 +587,47 @@ def main():
     parser.add_argument("--eth-rx-slots", default=4, type=int,
         help="RX slots (2 KB each) per Ethernet port with --with-pcie, a power of two up to 32 (default: 4): "
              "received frames are dropped when the host has not emptied one (ethmacN_sram_writer_errors).")
+    parser.add_argument("--eth-tx-slots", default=4, type=int,
+        help="TX slots (2 KB each) per Ethernet port with --with-pcie, a power of two up to 32 (default: 4).")
     parser.add_argument("--with-pcie-analyzer", action="store_true",
         help="LiteScope capture of the TLP streams at the Gowin PCIe hard IP (over UARTBone).")
     parser.add_argument("--with-spi-flash", action="store_true",
         help="Let the design rewrite its SPI flash over UARTBone (for a board in a PCIe slot).")
+    parser.add_argument("--with-prbs", action="store_true",
+        help="PRBS31 generator and error counter in the 5gbaser/10gbaser PHYs (ethphyN_control/rx_prbs_errors).")
     parser.add_argument("--sys-clk-freq", default=None, type=float,
         help="System clock frequency (default: 50 MHz, 75 MHz with --with-pcie).")
     parser.add_argument("--output-dir", default=None,                        help="Build output directory.")
     parser.add_argument("--skip-software-headers", action="store_true",
         help="With --with-pcie, do not overwrite the checked-in PCIe software headers.")
+    for option in ["place", "route"]:
+        parser.add_argument(f"--{option}-option", default=None, type=int,
+            help=f"Gowin's {option}_option: another {'placement' if option == 'place' else 'routing'}, for a build that misses timing.")
+    parser.add_argument("--timing-margin", default=None, type=float,
+        help="Constrain the clocks this much faster than they run, in %% (default: "
+             f"{', '.join(f'{m} for {phy}' for phy, m in TANG_TIMING_MARGINS.items())}; else 0).")
     parser.add_argument("--allow-timing-violations", action="store_true",
-        help="Do not fail on setup/hold violations after --build (for timing work: do not flash the image).")
+        help="Do not fail on timing violations after --build (for timing work: do not flash the image).")
     args = parser.parse_args()
 
-    if args.build and args.sfp_phy in TANG_SFP_PHYS_NO_TIMING and not args.allow_timing_violations:
-        parser.error(f"--sfp-phy {args.sfp_phy} does not meet timing yet: its images can lose PCIe and "
-            "UARTBone (--allow-timing-violations to build one anyway).")
+    timing_margin = args.timing_margin
+    if timing_margin is None:
+        timing_margin = TANG_TIMING_MARGINS.get(args.sfp_phy, 0)
 
     try:
         soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
-            eth_rx_slots=args.eth_rx_slots, with_rx_header=not args.no_rx_header,
-            with_events=args.with_events,
+            eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
+            with_rx_header=not args.no_rx_header, with_events=args.with_events, with_prbs=args.with_prbs,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))
+    for option in ["place", "route"]:
+        if getattr(args, f"{option}_option") is not None:
+            soc.platform.toolchain.options[f"{option}_option"] = getattr(args, f"{option}_option")
+    if timing_margin:
+        tighten_clocks(soc.platform.toolchain, timing_margin)
     builder = Builder(soc, output_dir=args.output_dir,
         csr_csv=None if args.output_dir is None else f"{args.output_dir}/csr.csv")
     builder.build(run=args.build)
@@ -537,7 +644,7 @@ def main():
 
     if args.build and not args.allow_timing_violations:
         try:
-            check_timing(builder.output_dir)
+            check_timing(builder.output_dir, timing_margin)
         except ValueError as e:
             raise SystemExit(f"Error: {e}")
 

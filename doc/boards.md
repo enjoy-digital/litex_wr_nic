@@ -147,9 +147,8 @@ identification or a calibration database match.
 `10gbaser` (10.3125 Gb/s) is only for the Tang: the Acorn's GTP reaches 6.6 Gb/s at
 most (5GBASE-R at best), the GW5 SerDes 12.5 Gb/s, with one PLL per lane (mixed
 rates possible). On the Tang, `5gbaser` and `10gbaser` use the dock's 125 MHz
-reference (MS5351 PLL1). `10gbaser` works on both cages next to PCIe (Gowin
-1.9.12.02 SP2); `5gbaser` does not meet timing, so the target only
-builds it with `--allow-timing-violations`. See the
+reference (MS5351 PLL1). Both work on both cages next to PCIe (Gowin
+1.9.12.02 SP2); `5gbaser` was not linked with the Acorn yet. See the
 [Tang guide](tang_mega_138k_pro.md#10gbase-r).
 
 2500BASE-X on the Acorn (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`)

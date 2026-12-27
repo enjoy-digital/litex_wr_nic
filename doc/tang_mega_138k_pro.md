@@ -178,7 +178,9 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
 - Needs LiteEth #346/#348 (link-down PHY reset) and, in LitePCIe, #277 (TX byte
   enables), #278 (straddled RX TLPs) and the MSI request fix of #272: without
   them the hard IP sends malformed completions, RX TLPs get lost and interrupts
-  stop.
+  stop. Recommended: LiteX's `ClockDomainCrossing(with_common_rst=True)` reset fix (not upstream yet: branch
+  `fix/cdc-common-rst-stale-words` of ohault/litex). Without it the build works, but old words are sent again
+  after a reset (see "PCIe resets").
 - The GW5 SerDes needs a configuration (`.csr`) for the PCIe quad (Q0, reference
   clock Q0 REFCLK0 from the slot), and the LitePCIe IP does not provide one yet
   (LitePCIe PR #272 generates it). `--pcie-serdes-csr` loads one with `set_csr`;
@@ -194,9 +196,10 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
 - The script writes the PCIe software headers into the driver directory unless
   `--skip-software-headers`.
 - Timing at the default 75 MHz system clock is placement-dependent with
-  Gowin 1.9.12: try `place_option` 0-4 (and `route_option`) in `run.tcl` when a
-  build misses it. `--build` fails when the timing report has setup or hold
-  violations (Gowin itself does not); `--allow-timing-violations` skips the check.
+  Gowin 1.9.12: try `--place-option` 0-4 (and `--route-option`) when a
+  build misses it. `--build` fails when the timing report has setup, hold, recovery or
+  removal violations, or lacks one of these tables or a constrained clock (Gowin itself does not fail);
+  `--allow-timing-violations` skips the check.
   Do not flash such an image: it can lose PCIe and UARTBone, and in a slot nothing
   else can rewrite the flash (JTAG only works with the host powered off).
 - `--eth-rx-slots` sets the receive slots per port (default 4). Frames received
@@ -277,14 +280,48 @@ Tested against an Acorn LiteEth NIC over SFP0: 30000 frames Acorn to Tang with
 0 errors; Tang to Acorn errors came only from the Acorn's receive DMA (zeroed
 frame tails, fixed by litex_wr_nic #127).
 
+### PCIe resets
+
+PERST# resets the PCIe controller and the `pcie` clock domain, not the rest of the NIC: sys is only
+reset by the loss of its PLL's lock. A driver reload resets nothing in the FPGA on this board: the
+CRG has no reset input, so `ctrl_reset` has no effect, and only the driver stops the DMAs.
+
+- LiteX's `ClockDomainCrossing` with a common reset sent the last words of its (empty) FIFO again after a
+  reset. In simulation of these images' crossings, a PERST# did it every time for received TLPs and about
+  one time in two for MSIs, and never with the LiteX fix. Without the fix the build works, with this bug.
+- During PERST# the crossings to the controller accept the words of the core and lose them. With
+  LiteX's `with_rst_gating`, which stalls the core instead, the simulation showed TLPs queued before
+  the reset sent to the host after it, the first one without its header.
+- The `10gbaser`/`5gbaser` images also drop the end of a TLP cut by a short PERST#
+  (`gw5_pcie_pipelining.py`); LitePCIe's datapath, in the other images, sends it.
+
+**Stop the interfaces before a warm reboot** (interfaces down, or driver unloaded). A PERST# with TX traffic
+running is expected to stop TX on both ports until the FPGA is reloaded:
+
+- PERST# loses the Completions of the reads in flight, and the DMA readers in sys wait for them forever.
+  In simulation of the `10gbaser`/`5gbaser` images, `ethmacN_sram_reader_level` stayed at 12 to 16 of 16 slots on
+  both ports after every PERST# under saturated TX traffic. `ctrl_reset`, or `pcie_dmaN_reader_enable` off and on,
+  did not help. An older 10GBASE-R image with LitePCIe's datapaths did the same 23 times out of 24.
+- The CSRs, the flash and `reload_reconfig` still worked over PCIe in that state, UARTBone too: reload the FPGA over
+  either one (see "Updating in a slot"), no JTAG needed. The first CSR write after such a PERST# can be lost:
+  write again if it had no effect.
+- With the interfaces stopped first and the TX slots empty, the simulated PERST# all recovered: no old TLP, traffic and MSIs
+  back.
+- The driver has no shutdown handler yet: nothing stops the DMAs before a reboot if the interfaces are left up.
+
+No warm reboot was tested on hardware with these images; a power cycle and a reload of the FPGA from its flash
+with a PCI rescan work. Test first a warm reboot with the interfaces down: the NIC enumerates, the
+AER counters stay at 0, both ports carry traffic again. A warm reboot under traffic comes last: expect TX to
+stop, then reload the FPGA.
+
 ### 10GBASE-R
 
 `--sfp-phy 10gbaser` (with `--with-pcie --eth-ports sfp0,sfp1`, `rj45` optional)
 uses LiteEth's `GW5_10G_BASER` on both Q1 lanes next to PCIe
 (`litex_wr_nic/gateware/gw5_10gbaser.py`): 64b/66b PCS and gearboxes in fabric,
 64 bits per clock at 161.13 MHz. `5gbaser` is the same datapath at half the rate
-(80.57 MHz). **Status: 10GBASE-R works on hardware on both cages next to PCIe (see
-"Tested" below); 5GBASE-R does not meet timing yet.**
+(80.57 MHz), to link with the Acorn's `5gbaser`. **Status: both work on hardware on both
+cages next to PCIe, with a cable between the cages (see "Tested" below); 5GBASE-R was not linked with the Acorn yet.**
 
 ```sh
 python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --sfp-phy 10gbaser \
@@ -295,14 +332,26 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   1.9.12.04 (the one LiteEth documents for its 10GBASE-R PHY). Both give the same
   timing and the same SerDes writes in the bitstream. The target sets `place_option 3`,
   1.9.12.04's default but not 1.9.12.02's.
-- Timing: 10GBASE-R with both cages meets all clocks, but with little margin (0.002 ns
-  worst slack, on sys; 0.009 ns on a transmit clock). The LiteEth stages that missed
-  161.13 MHz are replaced or registered by `baser_pipelining.py` and
-  `mac_pipelining.py`. Gowin's placement changes a lot with small changes of the
-  netlist: with `--eth-rx-slots` 8 or 16 all three builds missed timing (at best sys
-  68.5 MHz and PCIe 109.0 MHz for 125 MHz). 5GBASE-R, almost the same netlist as
-  10GBASE-R, also missed the sys and PCIe clocks in every build (best: 67.2 MHz and
-  108.8 MHz), so the target refuses to build it without `--allow-timing-violations`.
+- Timing: met with both cages, 16 RX and 16 TX slots and PRBS checkers, sys at 75 MHz. Frequencies
+  reached (worst of both ports for the lane clocks), with Gowin 1.9.12.02 SP2:
+
+  | Build | sys (75 MHz) | pcie (125 MHz) | lane TX | lane RX |
+  | --- | --- | --- | --- | --- |
+  | `10gbaser` (161.13 MHz) | 78.1 | 134.0 | 169.4 | 168.4 |
+  | `5gbaser` (80.57 MHz) | 79.6 | 133.7 | 144.6 | 131.7 |
+
+  These are the images tested on hardware (see "Tested" below), built without the NIC events
+  (`--with-events`) and before their gateware was merged with this one: the netlist changed a little since, and
+  was not built yet.
+- Gowin's place and route stops as soon as the constraints are met, so `--timing-margin`
+  constrains the clocks a few % faster than they run (default: 4 for `10gbaser`, 6 for
+  `5gbaser`). `--build` prints the frequency reached by each clock and fails when one is
+  under its real frequency. Placement still moves it by a few % from one netlist to another.
+- What makes it fit, all in `litex_wr_nic/gateware`: `gw5_pcie_pipelining.py` (LitePCIe's PHY
+  datapaths, read requests and Completions), `mac_pipelining.py` and `mac_crc.py` (MAC
+  CDCs, packet FIFOs and CRCs), `baser_pipelining.py` (PCS, gearboxes, XGMII adapters, PRBS
+  checkers) and `wb_register.py` (registers between the Wishbone bus and the CSRs/SPI flash, one
+  copy of the CSR bus per bank).
 - Reference clock: 125 MHz on Q1 REFCLK0, from the dock's **second** MS5351 (PLL1),
   not the 100 MHz REFCLK1 of the other line standards (PLL0): the lane PLL cannot
   make 10.3125 or 5.15625 Gb/s from 100 MHz. PLL1 may have no saved configuration: on
@@ -332,29 +381,79 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   2500BASE-X images; tests check it. The 5GBASE-R CDR bias is the generator's.
 - The MAC's 64-bit preamble/CRC/padding stages run in sys, only the packet FIFOs
   and CDCs at 161.13 MHz. At 75 MHz, sys carries 4.8 Gb/s per direction and port,
-  so a port cannot sustain more. TX frames are stored whole before they leave at
+  so a port cannot sustain more (a full 5GBASE-R line needs 80 MHz). TX frames are stored whole before they leave at
   line rate.
 - Received frames can be lost in two places, always whole. A 16 KB buffer per port
   absorbs the difference between the line and sys rates (about 10 full-size frames of a
   line rate burst); its losses are in `ethmacN_rx_datapath_drops`. Behind it, the NIC
-  has only 4 receive slots per port and does not stall the MAC: when the host does not
-  empty them in time, the losses are in `ethmacN_sram_writer_errors`. Read both, and
+  has 4 receive slots per port by default and does not stall the MAC (use `--eth-rx-slots 16
+  --eth-tx-slots 16`): when the host does not empty them in time, the losses are in `ethmacN_sram_writer_errors`. Read both, and
   `ethmacN_rx_datapath_crc_errors` for the link itself.
 - CSRs: `ethphyN_status` (`block_lock`, `high_ber`, `link_up`), `ethphyN_serdes_status`
   (`pll_lock`, `cdr_lock`), `ethphyN_link_resets` (PHY resets after 2 s without a
-  link), `sfpN_link_up_events`/`sfpN_link_down_events`. LEDs 1/2 = SFP0/SFP1 link.
+  link), `main_sfpN_link_up_events`/`main_sfpN_link_down_events`. LEDs 1/2 = SFP0/SFP1 link.
   `link_up` also falls when the recovered clock stops, if the CDR lock goes with it
   (`sfpN_rx_clk_freq_value` shows whether that clock runs).
-- Tested (SFP0 to SFP1 with a DAC, PCIe Gen2 x4, i7-12700K, one driver interrupt vector):
-  both links up at 10.3125 Gb/s, 10000 flood pings without loss, TCP 1.09/1.13 Gb/s
-  (1.29 Gb/s with `gro_flush_timeout` 10000 and `napi_defer_hard_irqs` 1), UDP 1.0 Gb/s
-  with less than 0.01 % loss, 180 s of bidirectional TCP at 820 Mb/s each way. The 4
-  receive slots dropped 0.1 % of the frames (`sram_writer_errors`). SFP1 received about 6
-  frames with a CRC error per million, SFP0 none: its receiver is not tuned yet. Not
-  tested: another 10G peer, unplugging the cable, a warm board.
+- Tested (SFP0 to SFP1 with a DAC, PCIe Gen2 x4, i7-12700K, Linux 6.8, 16 RX and 16 TX slots, without
+  `--with-events`, one driver interrupt vector):
+
+  | | `10gbaser` | `5gbaser` |
+  | --- | --- | --- |
+  | TCP, each way alone | 2.19 / 2.18 Gb/s | 2.16 / 2.13 Gb/s |
+  | TCP, both ways at once | 1.35 Gb/s each way | 1.35 Gb/s each way |
+  | UDP (1400 bytes), 1 Gb/s offered | no loss | no loss |
+  | UDP, 2 Gb/s offered | no loss | 1.2 % loss |
+  | UDP, 4 Gb/s offered | 2.27 Gb/s, 1.2 % loss | 2.20 Gb/s, 4.1 % loss |
+  | 240 s of TCP both ways | 1 retransmit | 2 retransmits |
+  | Frames with a CRC error, both ports | 0 | 0 |
+
+  On both: 2 GB of random data identical each way with the NIC checksums off, 40 up/down per interface with
+  UDP traffic both ways (traffic back in 0.9 s at most), 20 driver reloads out of 20 under traffic, no PCIe error. The
+  limit is the path to the host, not the links. Not tested: another 10G or 5G peer, unplugging the cable, a warm
+  board, `--with-events`.
+- SFP1's receiver at 10GBASE-R: with the generator's automatic equaliser (CTLE), SFP1 had 6 to 11 frames with a
+  CRC error per million, SFP0 none. `gw5_q1_10g_config.py` sets it by hand, to boost 9 and attenuation 7: with
+  PRBS31 from SFP0 over a DAC, no error in 50 s against about 3 counts per second in automatic mode; boosts 8 to 10
+  worked. Found on one board with one cable: check `ethmacN_rx_datapath_crc_errors` on another one. 5GBASE-R keeps the
+  automatic mode.
+- Gowin's generator also writes the RX couple mode of lane 1 (`cfg_rx_couple_mode`) in lane 2's register
+  (`0x9084dc`), so lane 1's (`0x9083dc`) kept its reset value. `gw5_q1_10g_config.py` writes it too; it did not
+  change the error rate.
+- The lanes' SerDes registers can be read and written at run time (`serdes_drp_*` CSRs,
+  `gw5_drp.py`), through the PCIe controller's DRP port, to tune a receiver without a build. Only the
+  Q1 quad can be reached (the top digit of the address is fixed). See "Tuning an SFP receiver".
+- `--with-prbs` adds LiteEth's PRBS31 generator and checker to the PHYs: enable
+  `tx_prbs31_enable`/`rx_prbs31_enable` in `ethphyN_control`, read `ethphyN_rx_prbs_errors`
+  (3 counts per isolated bit error).
 - Media: SFP+ DAC cables or 10G SFP+ modules (5GBASE-R: DAC cables or CDR-less
   modules).
 - The CSR map differs from the other images: regenerate the driver's headers.
+
+### Tuning an SFP receiver
+
+`tools/tang_serdes.py` reads and writes the SerDes registers of an image with the `serdes_drp`
+CSRs, over UARTBone or (`--pcie`) over PCIe on the host. The writes are lost when the FPGA is
+configured again: put a good setting in `gw5_q1_10g_config.py`.
+
+```sh
+python3 tools/tang_serdes.py --csr-csv <image>/csr.csv lanes                    # compare lanes 0 and 1
+python3 tools/tang_serdes.py --csr-csv <image>/csr.csv write 0x9083dc 0x31      # write, read back
+```
+
+Registers of lane 1 (SFP1), from Gowin's configurations and generator output, not from a register
+documentation. Lane 0's are 0x100 lower for `0x9083xx` and 0x200 lower for `0x9004xx`/`0x9005xx`:
+
+| Register | Setting | Values |
+| --- | --- | --- |
+| `0x9083dc` | RX couple mode | `0x31` (lane 0's); reset value: read `0x9085dc`, lane 3's, never written |
+| `0x9083d0` | CTLE boost, manual | `0x000BBBB1`, B from 0 to 15 (generator: 9) |
+| `0x9083d4` | CTLE attenuation, manual | `0x000AAAA1`, A from 0 to 15 (generator: 7) |
+| `0x9005a7`, `0x9005a2` | CTLE mode | manual: `0x60000000` then `0x00010000`; automatic: both 0 |
+| `0x90045c` | signal detect threshold [7:5], CDR VCO bias [4:1] | `0x7D`: 3 and 14 (10G); `0xD1`: 6 and 8 (5G) |
+| `0x90053e` | CDR restart | `0x00010000` then 0, after a change |
+
+The far end's transmitter counts too: over a SFP0-SFP1 cable, `0x908234` (level) and `0x908238`
+(cursors) of lane 0 feed SFP1.
 
 ### Updating in a slot
 
