@@ -35,6 +35,7 @@
 #include <linux/cdev.h>
 #include <linux/of_net.h>
 #include <linux/etherdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/dma-mapping.h>
 #include <linux/random.h>
 #include <linux/bitops.h>
@@ -1699,6 +1700,32 @@ static void litepcie_pci_remove(struct pci_dev *dev)
 	ida_free(&litepcie_board_ida, litepcie_dev->board_idx);
 }
 
+/* Function to stop the device before a reboot: reads in flight at the PCIe reset would never complete,
+ * and boards whose DMAs are not reset by it then stay stuck. */
+static void litepcie_pci_shutdown(struct pci_dev *dev)
+{
+	int i;
+	struct litepcie_device *litepcie_dev = pci_get_drvdata(dev);
+
+	if (!litepcie_dev)
+		return;
+
+	rtnl_lock();
+	for (i = 0; i < NUM_ETHMACS; i++) {
+		if (litepcie_dev->liteeth_devs[i]) {
+			struct net_device *netdev = litepcie_dev->liteeth_devs[i]->netdev;
+
+			netif_device_detach(netdev);
+			dev_close(netdev);
+		}
+	}
+	rtnl_unlock();
+
+	litepcie_writel(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR, 0);
+	(void)litepcie_readl(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR);
+	pci_clear_master(dev);
+}
+
 /* PCI device ID table */
 static const struct pci_device_id litepcie_pci_ids[] = {
 	/* Xilinx */
@@ -1772,6 +1799,7 @@ static struct pci_driver litepcie_pci_driver = {
 	.id_table    = litepcie_pci_ids,
 	.probe       = litepcie_pci_probe,
 	.remove      = litepcie_pci_remove,
+	.shutdown    = litepcie_pci_shutdown,
 	.err_handler = &litepcie_err_handler,
 };
 
