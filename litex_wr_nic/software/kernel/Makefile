@@ -5,17 +5,20 @@ ARCH?=$(shell uname -m)
 
 ccflags-y := -DDEBUG
 
-obj-m = litepcie.o liteuart.o
-litepcie-objs = main.o
+# Module name: another one for each gateware when a host has several boards (make DRIVER_NAME=...).
+DRIVER_NAME ?= litepcie
+
+obj-m = $(DRIVER_NAME).o liteuart.o
+$(DRIVER_NAME)-objs = main.o
 #liteuart-objs = liteuart.o
 
 
-all: litepcie.ko liteuart.ko
+all: $(DRIVER_NAME).ko liteuart.ko
 
-litepcie.ko: main.c
+$(DRIVER_NAME).ko: main.c
 	make -C $(KERNEL_PATH) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(shell pwd) modules
 
-litepcie.ko: litepcie.h config.h flags.h csr.h soc.h
+$(DRIVER_NAME).ko: litepcie.h config.h flags.h csr.h soc.h
 
 liteuart.ko: liteuart.c
 	make -C $(KERNEL_PATH) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) M=$(shell pwd) modules

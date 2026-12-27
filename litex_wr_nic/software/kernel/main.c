@@ -53,7 +53,7 @@
 //#define DEBUG_CSR
 //#define DEBUG_MSI
 
-#define LITEPCIE_NAME "litepcie"
+#define LITEPCIE_NAME KBUILD_MODNAME /* "litepcie", or the DRIVER_NAME given to make. */
 #define LITEPCIE_MINOR_COUNT 32
 
 #ifndef CSR_BASE
@@ -1068,6 +1068,41 @@ static struct ptp_clock_info litepcie_ptp_info = {
 /*                            LitePCIe Probe / Remove / Module                                    */
 /* -----------------------------------------------------------------------------------------------*/
 
+static bool any_board;
+module_param(any_board, bool, 0444);
+MODULE_PARM_DESC(any_board, "Also take the boards with another gateware than the driver's csr.h/soc.h");
+
+/* Length of an identifier without its build date (" YYYY-MM-DD HH:MM:SS") */
+static size_t litepcie_identifier_len(const char *s)
+{
+	size_t n = strlen(s);
+
+	if (n > 20 && s[n - 20] == ' ' && s[n - 15] == '-' && s[n - 12] == '-' &&
+	    s[n - 9] == ' ' && s[n - 6] == ':' && s[n - 3] == ':')
+		return n - 20;
+	return n;
+}
+
+/*
+ * The CSR addresses are those of one gateware, but boards share their PCI IDs: only take a board that
+ * runs the gateware this driver was built for, and leave the others to the driver built for them.
+ */
+static bool litepcie_identifier_match(struct pci_dev *dev, const char *fpga)
+{
+#ifdef CONFIG_IDENTIFIER
+	size_t n = litepcie_identifier_len(CONFIG_IDENTIFIER);
+
+	if (litepcie_identifier_len(fpga) != n || strncmp(fpga, CONFIG_IDENTIFIER, n)) {
+		dev_info(&dev->dev, "Driver built for another gateware: %s\n", CONFIG_IDENTIFIER);
+		return any_board;
+	}
+	if (strcmp(fpga, CONFIG_IDENTIFIER))
+		dev_warn(&dev->dev, "Driver built for another build of this gateware: %s\n",
+			CONFIG_IDENTIFIER);
+#endif
+	return true;
+}
+
 /* Function to probe the LitePCIe PCI device */
 static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
@@ -1130,17 +1165,21 @@ static int litepcie_pci_probe(struct pci_dev *dev, const struct pci_device_id *i
 		goto fail1;
 	}
 
+	/* Read, display and check the FPGA identifier (before any write to the board) */
+	for (i = 0; i < 255; i++)
+		fpga_identifier[i] = litepcie_readl(litepcie_dev, CSR_IDENTIFIER_MEM_BASE + i * 4);
+	fpga_identifier[255] = 0;
+	dev_info(&dev->dev, "Version %s\n", fpga_identifier);
+	if (!litepcie_identifier_match(dev, fpga_identifier)) {
+		ret = -ENODEV;
+		goto fail1;
+	}
+
 	/* Reset LitePCIe core */
 #ifdef CSR_CTRL_RESET_ADDR
 	litepcie_writel(litepcie_dev, CSR_CTRL_RESET_ADDR, 1);
 	msleep(10);
 #endif
-
-	/* Read and display the FPGA identifier */
-	for (i = 0; i < 256; i++)
-		fpga_identifier[i] = litepcie_readl(litepcie_dev, CSR_IDENTIFIER_MEM_BASE + i * 4);
-	dev_info(&dev->dev, "Version %s\n", fpga_identifier);
-
 
 	/* Enable PTM */
 	ret = pci_enable_ptm(dev, NULL);
