@@ -74,6 +74,45 @@ def test_writer_pcie_lengths_and_memory(dw, endianness):
     run_simulation(dut, bench())
 
 
+def test_writer_pcie_slot_pending_only_when_transfer_done():
+    # The host polls the pending slots: a slot must not be reported while its DMA to host memory
+    # is still running (the host would read a partial frame), and must be the slot latched at the
+    # start of the transfer even if the host frees a lower slot meanwhile.
+    dut = LiteEthMACSRAMWriter(64, depth=64)
+    dut.specials += dut.mems
+
+    def bench():
+        yield dut._enable.storage.eq(1)
+        yield dut._pcie_host_addrs.storage.eq((0x1000 << 32) | 0x2000)
+        for number, expected_slot in enumerate([0, 1]):
+            yield from send(dut.sink, bytes(range(64)), 8)
+            for _ in range(30):
+                yield
+                if (yield dut.start):
+                    break
+            else:
+                raise AssertionError("Missing RX DMA request")
+            # Transfer running (ready low): nothing new reported.
+            for _ in range(20):
+                yield
+                assert (yield dut._pending_slots.status) == (0b01 if number else 0)
+            if number:
+                # The host frees slot 0 during the transfer to slot 1.
+                yield dut._pending_clear.storage.eq(0b01)
+                yield dut._pending_clear.re.eq(1)
+                yield
+                yield dut._pending_clear.re.eq(0)
+                yield
+            yield dut.ready.eq(1)
+            yield
+            yield dut.ready.eq(0)
+            for _ in range(3):
+                yield
+            assert (yield dut._pending_slots.status) == (1 << expected_slot)
+
+    run_simulation(dut, bench())
+
+
 @pytest.mark.parametrize("dw", [8, 16, 32, 64])
 def test_writer_qualifies_errors_on_every_beat_and_recovers(dw):
     dut = LiteEthMACSRAMWriter(dw, depth=64, with_eth_pcie=False)

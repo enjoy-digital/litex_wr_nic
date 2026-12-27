@@ -34,6 +34,7 @@ class LitePCIe2WishboneDMA(LiteXModule):
         bus_addr  = Signal(32)
         length    = Signal(32)
         dma_done  = Signal()
+        dma_sent  = Signal()
 
         # PCIe -> Wishbone.
         # -----------------
@@ -49,9 +50,20 @@ class LitePCIe2WishboneDMA(LiteXModule):
             self.wb_dma.add_ctrl()
             self.comb += wb_dma.source.connect(dma.sink)
 
+        # PCIe DMA Sent.
+        # --------------
+        # Wishbone -> PCIe: the PCIe DMA accepts the descriptor at the start and buffers up to a few
+        # requests of data, so the transfer is only complete once its last request has been emitted
+        # (DMA IRQ). Reporting it earlier lets the host see the slot (MSI/pending) before its last
+        # writes and read a partial frame.
+        self.fsm = fsm = FSM(reset_state="IDLE")
+        if mode == "wb2pcie":
+            self.sync += If(fsm.ongoing("IDLE"), dma_sent.eq(0)).Elif(dma.irq, dma_sent.eq(1))
+        else:
+            self.comb += dma_sent.eq(1)
+
         # FSM.
         # ----
-        self.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
             wb_dma.enable.eq(0),
             # Wait for a Descriptor.
@@ -78,7 +90,7 @@ class LitePCIe2WishboneDMA(LiteXModule):
             ),
 
             # Wait Wishbone DMA and PCIe DMA to be done.
-            If(wb_dma.done & dma_done,
+            If(wb_dma.done & dma_done & dma_sent,
                 self.irq.eq(1),
                 desc.ready.eq(1),
                 NextState("IDLE"),
