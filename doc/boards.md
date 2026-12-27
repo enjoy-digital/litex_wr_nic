@@ -195,6 +195,38 @@ Gen2 x1 link carrying both ends) bounds it, not the line rate. 32 RX slots
 (`--eth-rx-slots 32`, the most the NIC supports) only gave TCP 572 Mbit/s.
 No 5GBASE-R link partner other than the Acorn itself has been tested yet.
 
+### Acorn flash updates over PCIe
+
+`acorn_liteeth_nic.py --with-spi-flash` adds an SPI flash master (LiteSPI, CSRs
+only, clock through STARTUPE2), the ICAPE2 CSRs and a delayed reload from the
+flash to the NIC image. `tools/acorn_flash.py` then updates the flash from the PCIe
+host, without a JTAG cable (`tools/tang_flash.py` must be next to it; root, the
+NIC driver can stay loaded except for `--reload`):
+
+```sh
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv --info
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv \
+    --bin <new image>/gateware/sqrl_acorn_operational.bin --reload
+```
+
+The flash holds two images, which every build produces:
+
+| Offset | File | Role |
+| --- | --- | --- |
+| 0x000000 | `sqrl_acorn_fallback.bin` | Started first, jumps to the operational image; runs itself when that one fails (CRC error, watchdog) |
+| 0x400000 | `sqrl_acorn_operational.bin` | The image that updates replace |
+
+An update only writes the operational image, so an interrupted one, or a file
+that does not configure the FPGA, leaves a board that still starts with flash
+access. An image that configures but whose PCIe does not work is not detected and
+needs JTAG. The tool refuses files built for another FPGA or for the other place,
+and an update when there is no fallback image at 0.
+
+To install both images the first time, either `--build --flash --with-spi-flash`
+over JTAG, or, from an image with the option loaded in RAM (`--load`), the tool
+with `--fallback <image>/gateware/sqrl_acorn_fallback.bin` as well (`--dump`
+saves the previous contents first). The fallback image must have the option too.
+
 ### Acorn baseboards
 
 `--baseboard` (`acorn_liteeth_nic.py`, `acorn_wr_nic.py`) selects the LiteX Acorn

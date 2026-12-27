@@ -87,13 +87,14 @@ class PCIeBAR:
 # SPI Flash ----------------------------------------------------------------------------------------
 
 class SPIFlash:
-    def __init__(self, bus, name="spiflash_mmap"):
+    def __init__(self, bus, name="spiflash_mmap", divisor=4):
         self.bus  = bus
         self.regs = {r: getattr(bus.regs, f"{name}_{r}") for r in (
-            "master_cs", "master_phyconfig", "master_rxtx", "master_status", "mmap_write_config")}
+            "master_cs", "master_phyconfig", "master_rxtx", "master_status", "mmap_write_config")
+            if hasattr(bus.regs, f"{name}_{r}")} # No mmap_write_config on a master-only LiteSPI.
         # SCK = sys/(2*(divisor+1)). At 75 MHz the build default (2, 12.5 MHz) reads one bit early
         # (JEDEC ID 0xf7a00c for 0xef4018); 4 (7.5 MHz) reads correctly.
-        bus.regs.spiflash_phy_clk_divisor.write(4)
+        bus.regs.spiflash_phy_clk_divisor.write(divisor)
 
     def xfer(self, value, nbytes):
         regs = self.regs
@@ -153,6 +154,52 @@ class SPIFlash:
         words = self._words([0]*(size//4))
         self.regs["master_cs"].write(0)
         return b"".join(w.to_bytes(4, "big") for w in words)
+
+def write_flash(flash, data, offset, verify=True):
+    """Erase the 64 KB blocks covering `data`, program it and read it back with the master CSRs.
+    Returns False when the read-back differs."""
+    blocks = range(offset, offset + len(data), BLOCK_SIZE)
+    t = time.time()
+    for i, addr in enumerate(blocks):
+        flash.erase_block(addr)
+        print(f"\rErase {i + 1}/{len(blocks)}", end="", flush=True)
+    print(f" ({time.time() - t:.0f} s)")
+
+    t = time.time()
+    for pos in range(0, len(data), PAGE_SIZE):
+        page = data[pos:pos + PAGE_SIZE]
+        if page != b"\xff"*len(page): # Erased already.
+            flash.program_page(offset + pos, page)
+        if (pos // PAGE_SIZE) % 256 == 0:
+            print(f"\rProgram {pos*100//len(data)}%", end="", flush=True)
+    print(f"\rProgram 100% ({time.time() - t:.0f} s)")
+
+    if verify:
+        t    = time.time()
+        back = b"".join(flash.read(offset + pos, min(BLOCK_SIZE, len(data) - pos))
+            for pos in range(0, len(data), BLOCK_SIZE))
+        ok = back == data
+        print(f"Verify {'OK' if ok else 'FAILED'}: CRC32 file 0x{zlib.crc32(data):08x}, "
+              f"flash 0x{zlib.crc32(back):08x} ({time.time() - t:.0f} s)")
+        if not ok:
+            return False
+    return True
+
+def reload_pcie(bus, bdf):
+    """Trigger the image's delayed reload, remove the device from the host first (so the link drop
+    is not a surprise to it), then rescan once the new image runs. Returns whether it is back."""
+    bus.regs.reload_reconfig.write(0xac)
+    bus.regs.ctrl_scratch.read() # Flush the posted write.
+    bus.close()
+    with open(f"/sys/bus/pci/devices/{bdf}/remove", "w") as f:
+        f.write("1")
+    time.sleep(3)
+    with open("/sys/bus/pci/rescan", "w") as f:
+        f.write("1")
+    time.sleep(1)
+    present = os.path.exists(f"/sys/bus/pci/devices/{bdf}")
+    print(f"Rescanned: {bdf} {'present' if present else 'missing'}.")
+    return present
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -275,46 +322,12 @@ def flash_pcie(args, data, offset):
     if jid in (0x000000, 0xffffff):
         sys.exit("No SPI flash answer.")
 
-    blocks = range(offset, offset + len(data), BLOCK_SIZE)
-    t = time.time()
-    for i, addr in enumerate(blocks):
-        flash.erase_block(addr)
-        print(f"\rErase {i + 1}/{len(blocks)}", end="", flush=True)
-    print(f" ({time.time() - t:.0f} s)")
-
-    t = time.time()
-    for pos in range(0, len(data), PAGE_SIZE):
-        page = data[pos:pos + PAGE_SIZE]
-        if page != b"\xff"*len(page): # Erased already.
-            flash.program_page(offset + pos, page)
-        if (pos // PAGE_SIZE) % 256 == 0:
-            print(f"\rProgram {pos*100//len(data)}%", end="", flush=True)
-    print(f"\rProgram 100% ({time.time() - t:.0f} s)")
-
-    if not args.no_verify:
-        t    = time.time()
-        back = b"".join(flash.read(offset + pos, min(BLOCK_SIZE, len(data) - pos))
-            for pos in range(0, len(data), BLOCK_SIZE))
-        ok = back == data
-        print(f"Verify {'OK' if ok else 'FAILED'}: CRC32 file 0x{zlib.crc32(data):08x}, "
-              f"flash 0x{zlib.crc32(back):08x} ({time.time() - t:.0f} s)")
-        if not ok:
-            sys.exit(1)
+    if not write_flash(flash, data, offset, verify=not args.no_verify):
+        sys.exit(1)
 
     if args.reload:
-        # The design waits before pulling RECONFIG_N low: remove the device from the host first, so
-        # the link drop is not a surprise to the host, then rescan once the new image runs.
         print("Reloading the FPGA from the flash.")
-        bus.regs.reload_reconfig.write(0xac)
-        bus.regs.ctrl_scratch.read() # Flush the posted write.
-        bus.close()
-        with open(f"/sys/bus/pci/devices/{bdf}/remove", "w") as f:
-            f.write("1")
-        time.sleep(3)
-        with open("/sys/bus/pci/rescan", "w") as f:
-            f.write("1")
-        time.sleep(1)
-        print(f"Rescanned: {bdf} {'present' if os.path.exists(f'/sys/bus/pci/devices/{bdf}') else 'missing'}.")
+        reload_pcie(bus, bdf)
         return
     bus.close()
 

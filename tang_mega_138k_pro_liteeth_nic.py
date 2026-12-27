@@ -72,6 +72,7 @@ from litepcie.software import generate_litepcie_software_headers
 from litex_wr_nic.eth_ports import (SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy, sfp_index,
     add_eth_port_arguments)
 from litex_wr_nic.gateware.soc import LiteXWRNICSoC
+from litex_wr_nic.gateware.fpga_reload import FPGAReload
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
 from litex_wr_nic.gateware.gw5_q1_2500_config import serdes_2500_csr
@@ -155,34 +156,6 @@ class CRG(LiteXModule):
                 o_CLKOUT   = clk25,
             )
             self.specials += DDROutput(1, 0, platform.request("ephy_clk"), clk25)
-
-# FPGA Reload --------------------------------------------------------------------------------------
-
-class FPGAReload(LiteXModule):
-    """Reload the FPGA from its SPI flash: writing 0xAC to `reconfig` pulls RECONFIG_N (`active`)
-    low for `pulse` s, `delay` s after the write, so a host that wrote it over PCIe can remove the
-    device before the link drops."""
-    def __init__(self, sys_clk_freq, delay=1.0, pulse=1e-3):
-        self.active   = Signal()
-        self.reconfig = CSRStorage(8, description="Write 0xAC to reload the FPGA from the SPI "
-            f"flash (RECONFIG_N low for {pulse*1e3:g} ms, {delay:g} s after the write).")
-
-        # # #
-
-        # active is combinational from a counter that powers up at 0: a register driving the pin
-        # (or its inverse) can power up active before the first sys clock edge resets it, and
-        # RECONFIG_N low at wake-up reloads the FPGA in a loop.
-        pulse_ticks = max(int(pulse*sys_clk_freq), 1)
-        delay_ticks = int(delay*sys_clk_freq)
-        count       = Signal(max=delay_ticks + pulse_ticks + 1)
-        self.sync += [
-            If(self.reconfig.re & (self.reconfig.storage == 0xac),
-                count.eq(delay_ticks + pulse_ticks)
-            ).Elif(count != 0,
-                count.eq(count - 1)
-            ),
-        ]
-        self.comb += self.active.eq((count != 0) & (count <= pulse_ticks))
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
