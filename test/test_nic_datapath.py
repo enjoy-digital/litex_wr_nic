@@ -37,20 +37,25 @@ from nic_pcie_model import PHYModel
 
 # NIC Datapath -------------------------------------------------------------------------------------
 
-rx_base = 0x20_0000
-tx_base = 0x10_0000
+rx_base     = 0x20_0000
+tx_base     = 0x10_0000
+status_base = 0x30_0000
 
 class NICDatapath(LiteXModule):
     """As LiteXWRNICSoC.add_pcie_nic, without the MAC core and the SoC."""
-    def __init__(self, nrxslots=16, ntxslots=4, with_rx_header=False, eth_phy=None, **phy_kwargs):
+    def __init__(self, nrxslots=16, ntxslots=4, with_rx_header=False, eth_phy=None, with_events=False,
+        max_pending_requests=4, **phy_kwargs):
         self.nrxslots       = nrxslots
         self.ntxslots       = ntxslots
         self.with_rx_header = with_rx_header
         self.phy       = PHYModel(**phy_kwargs)
-        self.endpoint  = LitePCIeEndpoint(self.phy, max_pending_requests=4, endianness=self.phy.endianness)
+        self.endpoint  = LitePCIeEndpoint(self.phy, max_pending_requests=max_pending_requests, endianness=self.phy.endianness)
         self.dma       = LitePCIeDMA(self.phy, self.endpoint, with_table=False)
         if eth_phy is None:
-            self.interface = LiteEthMACPCIeInterface(nrxslots, ntxslots, with_rx_header=with_rx_header)
+            self.interface = LiteEthMACPCIeInterface(nrxslots, ntxslots,
+                with_rx_header = with_rx_header,
+                with_events    = with_events,
+            )
         else:
             self.eth_phy   = eth_phy
             self.mac       = LiteEthPCIeMAC(eth_phy, nrxslots, ntxslots,
@@ -61,6 +66,9 @@ class NICDatapath(LiteXModule):
         self.comb += self.interface.connect_dma(self.dma)
         self.writer = self.interface.sram.writer
         self.reader = self.interface.sram.reader
+        if with_events:
+            self.events = self.interface.sram.events
+        self.interrupts = {"rx": 0, "tx": 0}
 
         # Registers read by the driver: pending slots at 0x00, length of slot n at 0x80 + 4*n.
         self.mmap = mmap = LitePCIeWishboneMaster(self.endpoint)
@@ -181,6 +189,84 @@ def host_receive(dut, frames, mode, idle=lambda: 0):
             yield
             yield
 
+# With the events: nothing is read from the registers, and the driver only looks at the host memory after
+# an interrupt it has requested.
+
+def pulse(csr, value):
+    yield csr.storage.eq(value)
+    yield csr.re.eq(1)
+    yield
+    yield csr.re.eq(0)
+
+@passive
+def monitor_interrupts(dut):
+    sram = dut.interface.sram
+    while True:
+        yield
+        for name, irq in [("rx", sram.rx_irq), ("tx", sram.tx_irq)]:
+            if (yield irq):
+                dut.interrupts[name] += 1
+
+def wait_interrupt(dut, name, last):
+    for _ in range(50000):
+        if dut.interrupts[name] != last:
+            return
+        yield
+    raise AssertionError(f"No {name} interrupt")
+
+def events_send(dut, frames, idle=lambda: 0):
+    reader, events, phy, nslots = dut.reader, dut.events, dut.phy, dut.ntxslots
+    yield reader._pcie_host_addrs.storage.eq(host_addrs(tx_base, nslots))
+    def free():
+        return nslots - (n - int.from_bytes(phy.read_host(status_base, 4), "little"))
+    phy.write_host(status_base, bytes(16))
+    for n, frame in enumerate(frames):
+        while not free():
+            last = dut.interrupts["tx"]
+            yield from pulse(events._tx_arm, (n - nslots + max(nslots//2, 1)) & 0xffffffff)
+            yield from wait_interrupt(dut, "tx", last)
+        slot = n % nslots
+        phy.write_host(tx_base + 2048*slot, frame)
+        yield from pulse(reader._command, (slot << 16) | len(frame))
+        yield
+        for _ in range(idle()):
+            yield
+
+@passive
+def events_receive(dut, frames, idle=lambda: 0, usecs=0, nframes=8):
+    writer, events, phy, nslots = dut.writer, dut.events, dut.phy, dut.nrxslots
+    for slot in range(nslots):
+        phy.write_host(rx_base + 2048*slot, bytes(16))
+    yield writer._pcie_host_addrs.storage.eq(host_addrs(rx_base, nslots))
+    yield events._status_addr.storage.eq(status_base)
+    yield events._rx_usecs.storage.eq(usecs)
+    yield events._rx_frames.storage.eq(nframes)
+    yield events._enable.storage.eq(1)
+    yield writer._enable.storage.eq(1)
+    seq = 0
+    while True:
+        clear = 0
+        while True:
+            slot   = seq % nslots
+            header = phy.read_host(rx_base + 2048*slot, 8)
+            # Not cleared: an older frame has another number.
+            if not (header[2] & 1) or int.from_bytes(header[4:], "little") != seq:
+                break
+            frames.append(phy.read_host(rx_base + 2048*slot + 16, int.from_bytes(header[:2], "little")))
+            clear |= 1 << slot
+            seq   += 1
+            if clear.bit_count() >= max(nslots//4, 1):
+                yield from pulse(writer._pending_clear, clear)
+                clear = 0
+        if clear:
+            yield from pulse(writer._pending_clear, clear)
+        for _ in range(idle()):
+            yield
+        last = dut.interrupts["rx"]
+        yield from pulse(events._rx_arm, seq)
+        while dut.interrupts["rx"] == last:
+            yield
+
 # Data ---------------------------------------------------------------------------------------------
 
 def random_frames(rng, n):
@@ -241,6 +327,46 @@ def test_random_full_duplex(mode, with_rx_header, nrxslots):
         bench(),
         host_send(dut, tx, idle=lambda: rng.choice([0, 0, 300])),
         host_receive(dut, rx_received, mode, idle=lambda: rng.choice([0, 0, 1500 if nrxslots <= 4 else 100])),
+        mac_receive(dut, tx_received, tx_times, ready=lambda: rng.random() < 0.8),
+        dut.phy.generator(),
+    ])
+
+
+@pytest.mark.parametrize("nrxslots, ntxslots, usecs", [(16, 16, 0), (16, 4, 2), (3, 3, 0), (1, 1, 0)])
+def test_events_random_full_duplex(nrxslots, ntxslots, usecs):
+    # As test_random_full_duplex, only with the requested interrupts: a lost one stops the traffic.
+    rng = random.Random(f"{nrxslots}{ntxslots}{usecs}")
+    dut = NICDatapath(nrxslots, ntxslots, with_rx_header=True, with_events=True, stall=0.3, seed=1,
+        completion_size  = rng.choice([64, 128, 256]),
+        max_payload_size = rng.choice([128, 256]))
+    tx, rx                 = random_frames(rng, 25), random_frames(rng, 35)
+    tx_received, tx_times  = [], []
+    rx_received            = []
+
+    def bench():
+        for _ in range(10):
+            yield
+        yield from mac_send(dut.interface.sink, rx,
+            gap=lambda length: rng.choice([2, 2, 2, length//4, 1000]))
+        for _ in range(40000):
+            yield
+            if len(tx_received) == len(tx) and len(rx_received) + (yield dut.writer._errors.status) == len(rx):
+                break
+        for _ in range(1000):
+            yield
+        assert tx_received == tx
+        ids = [int.from_bytes(frame[:4], "little") for frame in rx_received]
+        assert ids == sorted(set(ids)) # Arrival order.
+        assert rx_received == [rx[i] for i in ids]
+        assert len(rx_received) + (yield dut.writer._errors.status) == len(rx)
+        assert (yield dut.writer._pending_slots.status) == 0
+        assert int.from_bytes(dut.phy.read_host(status_base, 4), "little") == len(tx)
+
+    run_simulation(dut, [
+        bench(),
+        monitor_interrupts(dut),
+        events_send(dut, tx, idle=lambda: rng.choice([0, 0, 300])),
+        events_receive(dut, rx_received, idle=lambda: rng.choice([0, 0, 100, 1500 if nrxslots <= 4 else 100]), usecs=usecs),
         mac_receive(dut, tx_received, tx_times, ready=lambda: rng.random() < 0.8),
         dut.phy.generator(),
     ])

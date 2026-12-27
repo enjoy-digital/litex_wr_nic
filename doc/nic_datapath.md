@@ -9,6 +9,8 @@ descriptor table) per NIC port (`litex_wr_nic/gateware/nic/`, `LiteXWRNICSoC.add
 - RX (`LiteEthMACSRAMWriter`): the write descriptors are queued: a frame is read from the SRAM (one
   64-bit word per cycle) while the previous one is still being written to the host.
 - Only the frame crosses the PCIe link: reads are rounded up to 8 bytes, writes to 16 bytes.
+- Events (`LiteEthMACEvents`, optional): the driver requests its interrupts and finds everything in the
+  host memory. It reads no register to receive and send.
 
 Simulated with the real LitePCIe DMAs on a model of a Gen2 x1 link (500 MB/s, 1.8 us read round trip,
 256-byte payloads, 512-byte read requests, 125 MHz, 4 TX slots; `test/test_nic_datapath.py`),
@@ -24,6 +26,16 @@ From 512 bytes the link itself is the limit (without DLLPs: about 5 % less on ha
 rates are with 256-byte Completions: with a host that splits them in 64 bytes, a 1514-byte frame
 takes 500 cycles (3.03 Gb/s). All the ports share the link.
 
+The outstanding read requests (`max_pending_requests`, shared by the ports) limit the TX when the reads
+are slow. Simulated with 1514-byte frames, 64-byte Completions and the events:
+
+| Read round trip | 4 requests | 8 requests | 8 requests, with RX at the same time |
+| --- | --- | --- | --- |
+| 1.8 us (idle)         | 3.03 Gb/s | 3.03 Gb/s | 3.03 Gb/s (RX 3.47) |
+| 8 us (under load)     | 1.71 Gb/s | 3.03 Gb/s | 2.89 Gb/s (RX 3.47) |
+
+`acorn_liteeth_nic.py` uses 8, the other targets 4.
+
 ## Driver interface
 
 The registers are the same with all the options. Constants (`soc.h`), for each port:
@@ -33,6 +45,7 @@ The registers are the same with all the options. Constants (`soc.h`), for each p
 | `ETHMACn_RX_SLOTS`, `ETHMACn_TX_SLOTS`, `ETHMACn_SLOT_SIZE` | Slots and size of a host buffer (2048). |
 | `ETHMACn_RX_RING`   | 1: the RX slots are used in ring order. |
 | `ETHMACn_RX_HEADER` | Bytes of the header before a RX frame: 16, or 0 without header. |
+| `ETHMACn_EVENTS`    | 1: with the `sram_events_*` and `sram_reader_command` registers. |
 
 The driver has to be built with the headers of the image: they are in the `driver/` directory of the
 build of `acorn_liteeth_nic.py` and `tang_mega_138k_pro_liteeth_nic.py`, which write the RX header by
@@ -67,10 +80,11 @@ RX:
 
   A header with its valid flag set means that the whole frame is in the buffer: no register
   has to be read (read the header, `dma_rmb()`, then the rest). The driver clears the first 8 bytes
-  of the header before it enables the slot (before `sram_writer_enable` or
-  `sram_writer_pending_clear`). `seq` is there to detect a missed or stale header.
+  of all the headers before `sram_writer_enable`, then a header is new when it is valid and has the
+  next `seq` (nothing to clear when a slot is given back).
 - The MSI does not push the writes to the host memory: it can arrive before the end of the frame it
-  signals. A read of any register after the MSI (as `pcie_msi_vector` in the handler) does.
+  signals. A read of any register after the MSI (as `pcie_msi_vector` in the handler) does. With the
+  events, no read is needed (see below).
 - At most 1552 bytes are written in a buffer (16 + 1536). The bytes after the frame, up to a multiple
   of 16, are not valid and can be from an older frame: do not use them.
 - After `sram_writer_enable` is cleared, no new transfer starts and `sram_writer_pending_slots` reads
@@ -86,6 +100,41 @@ TX:
   SRAM: its host buffer and its slot are free. It stays set until `sram_reader_pending_clear`: clear
   it before the slot is started again.
 
+Events (`ETHMACn_EVENTS`), once `sram_events_enable` is set (before `sram_writer_enable`; while it is 0,
+each frame gives an interrupt, as without the events):
+
+| Register | Use |
+| --- | --- |
+| `sram_events_rx_arm`      | Write the `seq` of the next RX frame: one RX interrupt is sent when this frame is written, at once if it already is. |
+| `sram_events_tx_arm`      | Write a number of TX frames: one TX interrupt is sent when the TX status has reached it, at once if it already has. |
+| `sram_events_status_addr` | Host address of the TX status, 16 bytes aligned to 16: number of frames done (`__le32`, since the reset), then 0. |
+| `sram_events_tx_count`    | The same number, to start from (the driver writes it to the status before the enable). |
+| `sram_events_rx_usecs`, `sram_events_rx_frames` | Moderation: the RX interrupt is sent this time after the frame (0 to 1023 us), or when this number of frames is waiting. |
+| `sram_reader_command`     | `slot << 16 \| length`: starts a frame, in place of the slot, length and start registers. |
+
+- An interrupt is only a hint: the driver looks at the host memory, then writes `rx_arm` with the next
+  `seq` it waits for, whatever it has found. If the MSI has overtaken its frame, the frame is not seen
+  yet but the gateware knows that it is written: it sends another MSI. A frame can't be missed, without
+  any register read and without order between the MSI and the data.
+- There is no interrupt between an interrupt and the next request: nothing to mask while polling. With
+  a MSI shared by the ports, a driver that has requested nothing for a port can ignore the MSI.
+- The TX status is written when no RX frame is waiting, else once a quarter of the slots is done. It is
+  up to date before a TX interrupt is sent. The slot of a frame counted there can be started again
+  (`sram_reader_pending_slots` is not used).
+- To restart the TX from an empty ring, read `sram_reader_level` first (it has to be 0), then
+  `sram_events_tx_count`: frames of a TX that was stuck can be sent between the two reads.
+- `sram_writer_pending_slots` also covers the status writes when `sram_writer_enable` is cleared: once
+  it reads 0, nothing is written anymore.
+
+The driver with the events: the skbs are freed when they are copied, the TX interrupt is only requested
+when the TX ring is full (for half of the slots free), and the moderation is set with
+`ethtool -C liteeth0 rx-usecs 10 rx-frames 8` (default: 10 us, half of the slots).
+
+One MSI is shared by all the ports: they are all handled by the CPU of this interrupt. Either
+`echo 1 > /sys/class/net/liteeth0/threaded` (one NAPI thread per port, that can run on another CPU), or
+`acorn_liteeth_nic.py --pcie-msi msi-x` (one vector per port and direction, not verified on hardware).
+A multi-vector MSI needs interrupt remapping (IOMMU) in the host with Linux on x86, MSI-X does not.
+
 Measured on an Acorn Baseboard Mini (PCIe Gen2 x1, two ports at 5GBASE-R with 16 RX and 4 TX slots,
 SFP0 to SFP1 DAC, i7-12700K, Linux 6.8, driver with `ETHMACn_RX_RING`/`ETHMACn_RX_HEADER` support):
 
@@ -96,4 +145,5 @@ SFP0 to SFP1 DAC, i7-12700K, Linux 6.8, driver with `ETHMACn_RX_RING`/`ETHMACn_R
 | UDP, 1400 bytes | 903 Mb/s | 1190 Mb/s, 0.03 % loss |
 
 The link is then not the limit: the driver still reads `sram_writer_pending_slots` once per interrupt,
-with about one interrupt per frame, and the 4 TX slots are often all in use.
+with about one interrupt per frame, and the 4 TX slots are often all in use. The events (with 16 TX slots
+and 8 read requests) remove both, their rates have not been measured on hardware yet.

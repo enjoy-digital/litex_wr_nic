@@ -90,8 +90,8 @@ ACORN_SFP_REFCLKS = {
 }
 
 class BaseSoC(LiteXWRNICSoC):
-    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=4,
-        with_rx_header=True, pcie_device_id=None,
+    def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
+        with_rx_header=True, with_events=True, pcie_device_id=None, pcie_msi="msi",
         baseboard=ACORN_BASEBOARD_DEFAULT, eth_ports=None, sfp_phy=SFP_PHY_DEFAULT, **kwargs):
         bb = acorn_baseboard(baseboard)
         if eth_ports is not None and "rj45" in str(eth_ports).lower() and baseboard == "standard":
@@ -136,9 +136,14 @@ class BaseSoC(LiteXWRNICSoC):
 
         # PCIe -------------------------------------------------------------------------------------
 
+        # MSI-X: one vector per port and direction (a single MSI has only one). The hard IP gives the
+        # PBA/table at fixed offsets in BAR0: CSR locations 3 and 4 (checked by add_pcie).
+        if pcie_msi == "msi-x":
+            self.csr.locs.update(pcie_msi=3, pcie_msi_table=4, leds=9, clk_measurement=13)
         self.pcie_phy = S7PCIEPHY(platform, platform.request("pcie_x1"),
             data_width = 64,
             bar0_size  = 0x20000,
+            msi_type   = pcie_msi,
             pclk_mux_direct_from_mmcm = True,
         )
         self.add_pcie_pipe_clock_constraints()
@@ -218,7 +223,11 @@ class BaseSoC(LiteXWRNICSoC):
         self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys,
             eth_nrxslots   = eth_rx_slots,
             eth_ntxslots   = eth_tx_slots,
-            with_rx_header = with_rx_header)
+            with_rx_header = with_rx_header,
+            with_events    = with_rx_header and with_events,
+            msi_type       = pcie_msi,
+            # The reads take 2 us, 8 us with traffic: 4 requests of 512 bytes would limit the TX to 1.7 Gb/s.
+            max_pending_requests = 8)
 
         # Leds -------------------------------------------------------------------------------------
 
@@ -274,10 +283,14 @@ def main():
         help="PCI device ID in hex (default: Xilinx 7021; E021 is in the driver's table and not claimed by m2sdr).")
     parser.add_argument("--eth-rx-slots", default=16, type=int,
         help="RX slots (2 KB each) per Ethernet port, 1 to 32 (default: 16; 4 dropped frames at ~650 Mb/s, measured at 1000BASE-X).")
-    parser.add_argument("--eth-tx-slots", default=4, type=int,
-        help="TX slots (2 KB each) per Ethernet port, 1 to 32 (default: 4).")
+    parser.add_argument("--eth-tx-slots", default=16, type=int,
+        help="TX slots (2 KB each) per Ethernet port, 1 to 32 (default: 16; the 4 of before were often all in use).")
     parser.add_argument("--no-rx-header", action="store_true",
-        help="Do not write the frame length before the RX frames in the host buffers (for a driver without support for it).")
+        help="Do not write the frame length before the RX frames in the host buffers (for a driver without support for it), also disables the events.")
+    parser.add_argument("--no-events", action="store_true",
+        help="Without the interrupts on request and the TX status in the host memory (LiteEthMACEvents).")
+    parser.add_argument("--pcie-msi", default="msi", choices=["msi", "msi-x"],
+        help="Interrupts: msi (default, one vector for all the ports) or msi-x (one per port and direction, not verified on hardware).")
     parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
         help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     add_eth_port_arguments(parser,
@@ -292,7 +305,8 @@ def main():
     # ----------
     try:
         soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
-            with_rx_header=not args.no_rx_header, pcie_device_id=args.pcie_device_id,
+            with_rx_header=not args.no_rx_header, with_events=not args.no_events,
+            pcie_device_id=args.pcie_device_id, pcie_msi=args.pcie_msi,
             baseboard=args.baseboard, eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
     except ValueError as e:
         parser.error(str(e))

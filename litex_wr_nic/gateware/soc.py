@@ -89,11 +89,15 @@ class LiteXWRNICSoC(SoCMini):
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
     def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
-        with_ptm=True, with_rx_header=False):
+        with_ptm=True, with_rx_header=False, with_events=False, max_pending_requests=4, msi_type="msi"):
         """PCIe NIC: LitePCIe core, one Ethernet MAC and PCIe DMA per PHY.
 
-        ``with_rx_header``: write a header with the frame length before the RX frames in the host
-        buffers (ETHMACn_RX_HEADER constant, see LiteEthMACSRAMWriter). The driver has to know it."""
+        - ``with_rx_header``: write a header with the frame length before the RX frames in the host
+          buffers (ETHMACn_RX_HEADER constant, see LiteEthMACSRAMWriter). The driver has to know it.
+        - ``with_events``: interrupts on request and TX status in the host memory (ETHMACn_EVENTS
+          constant, see LiteEthMACEvents). Off until the driver enables it.
+        - ``max_pending_requests``: outstanding PCIe reads, shared by the ports.
+        - ``msi_type``: of LitePCIe, the PHY has to be configured for the same one."""
         # The NIC's SRAM slot logic (pending slots/clear) and the driver are 32-bit: 32 slots at most.
         for slots in [eth_ntxslots, eth_nrxslots]:
             if not (1 <= slots <= 32):
@@ -116,13 +120,14 @@ class LiteXWRNICSoC(SoCMini):
         # ----------
         self.add_pcie(name="pcie", phy=pcie_phy,
             ndmas                = len(eth_phys),
-            max_pending_requests = 4,
+            max_pending_requests = max_pending_requests,
             data_width           = 64,
             with_dma_buffering   = False,
             with_dma_loopback    = False,
             with_dma_table       = False,
             with_ptm             = with_ptm, # PHYs without PTM support (Gowin) disable it.
             with_msi             = True,
+            msi_type             = msi_type,
             msis                 = pcie_msis,
         )
 
@@ -144,6 +149,7 @@ class LiteXWRNICSoC(SoCMini):
                 ntxslots       = eth_ntxslots,
                 nrxslots       = eth_nrxslots,
                 with_rx_header = with_rx_header,
+                with_events    = with_events,
                 with_timing_constraints = with_timing_constraints,
             )
             ethmac = self.get_module(ethmac_name)
@@ -155,14 +161,14 @@ class LiteXWRNICSoC(SoCMini):
             # Connect MSIs.
             # -------------
             self.comb += [
-                self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.writer.irq),
-                self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.reader.irq),
+                self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.rx_irq),
+                self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.tx_irq),
             ]
 
     # Add Ethernet MAC (PCIe) ----------------------------------------------------------------------
 
     def add_ethernet_pcie_mac(self, name, phy, phy_cd, ntxslots, nrxslots, with_rx_header=False,
-        with_timing_constraints=True):
+        with_events=False, with_timing_constraints=True):
         """64-bit MAC with its SRAMs only reached by the PCIe DMAs: no SoC bus slaves.
 
         For the PHYs whose clock is too fast for them (mac_sys_datapath), the preamble/CRC/padding
@@ -174,6 +180,8 @@ class LiteXWRNICSoC(SoCMini):
             ntxslots          = ntxslots,
             with_sys_datapath = getattr(phy, "mac_sys_datapath", False),
             with_rx_header    = with_rx_header,
+            with_events       = with_events,
+            sys_clk_freq      = self.sys_clk_freq,
         )
         ethmac = ClockDomainsRenamer({
             "eth_tx": phy_cd + "_tx",

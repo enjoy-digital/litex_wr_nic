@@ -18,10 +18,14 @@ port. The PCIe side is a descriptor stream and a data stream (LitePCIeDMAWriter/
 - Reader (TX): host slot -> SRAM slot -> MAC. The descriptors are queued and the frames are fetched
   ahead: the next slots are filled while the current one is sent.
 
+With LiteEthMACEvents, the driver has no register to read: the number of frames sent is written to the
+host memory, and it asks for its next interrupt instead of getting one for each frame.
+
 Words are in host order: the first byte of a frame is in bits 7:0, also at the lowest host address.
 """
 
 from litex.gen import *
+from litex.gen.genlib.misc import WaitTimer
 
 from liteeth.common import *
 
@@ -115,6 +119,9 @@ class LiteEthMACSRAMWriter(LiteXModule):
     When ``enable`` is cleared, the frames not yet given to the DMA are dropped. ``pending_slots``
     then reads 0 once the last write request has been emitted: the slots are free and the ring
     restarts from slot 0.
+
+    ``status`` (only used with the header) writes ``count`` (32-bit, 0 up to 16 bytes) at ``address``
+    in the host memory, between two frames. ``status_done`` pulses once its write request is emitted.
     """
     autocsr_exclude = {"mem"} # Not on the CSR bus.
 
@@ -124,6 +131,12 @@ class LiteEthMACSRAMWriter(LiteXModule):
         self.source = source = stream.Endpoint(dma_layout(64))          # To PCIe DMA.
         self.done   = Signal()                                          # From PCIe DMA: IRQ.
         self.irq    = Signal()                                          # To MSI.
+
+        self.status      = status = stream.Endpoint([("address", 32), ("count", 32)]) # From Events.
+        self.status_done = Signal()   # To Events.
+        self.run         = Signal()   # To Events: enabled.
+        self.count       = Signal(32) # To Events: frames written since enable was set.
+        self.waiting     = Signal()   # To Events: frame waiting in the SRAM.
 
         # Parameters.
         slotbits    = get_slot_bits(nslots)
@@ -154,7 +167,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
 
         # Run --------------------------------------------------------------------------------------
         # Cleared with enable, set again once the frames in flight are finished.
-        run     = Signal()
+        run     = self.run
         drained = Signal()
         self.sync += If(~self._enable.storage,
             run.eq(0)
@@ -246,6 +259,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
             self._slot.status.eq(stat_fifo.source.slot),
             self._length.status.eq(stat_fifo.source.length),
             self.ev.available.trigger.eq(stat_fifo.source.valid),
+            self.waiting.eq(stat_fifo.source.valid),
         ]
 
         # Host Slots -------------------------------------------------------------------------------
@@ -259,8 +273,8 @@ class LiteEthMACSRAMWriter(LiteXModule):
         pending_lengths = Array(Signal(lengthbits) for i in range(nslots))
         self.comb += [
             If(self._pending_clear.re, pending_clear.eq(self._pending_clear.storage & pending)),
-            # When disabled, slots being written are also reported.
-            self._pending_slots.status.eq(Mux(run, pending, busy)),
+            # When disabled, slots being written are also reported (slot 0 for the other writes).
+            self._pending_slots.status.eq(Mux(run, pending, busy | Mux(drained, 0, 1))),
         ]
         self.comb += [self._pending_length.status[32*i:32*(i + 1)].eq(pending_lengths[nslots - 1 - i]) for i in range(nslots)]
         self.sync += [
@@ -273,11 +287,13 @@ class LiteEthMACSRAMWriter(LiteXModule):
         ]
 
         # SRAM -> PCIe DMA -------------------------------------------------------------------------
-        # A frame is done with its last descriptor, the only one with an IRQ.
+        # A frame (or a status) is done with its last descriptor, the only one with an IRQ.
         self.desc_fifo = desc_fifo = stream.SyncFIFO(descriptor_layout(), 8, buffered=True)
         self.comb += desc_fifo.source.connect(desc)
 
-        self.busy_fifo = busy_fifo = stream.SyncFIFO([("slot", slotbits), ("length", lengthbits)], nslots)
+        # One entry more than the slots: a status can be in flight with a frame in each slot.
+        self.busy_fifo = busy_fifo = stream.SyncFIFO(
+            [("slot", slotbits), ("length", lengthbits), ("status", 1)], nslots + 1)
 
         self.read_pipe  = read_pipe  = LiteEthMACSRAMReadPipe(mem)
         # Timings: the DMA's ready would go through the read pipe to the end of frame logic.
@@ -294,9 +310,11 @@ class LiteEthMACSRAMWriter(LiteXModule):
         dma_words = Signal(wordbits + 1)
         length    = stat_fifo.source.length
         header    = Cat(length, Constant(0, 16 - lengthbits), Constant(rx_header_valid, 16), seq)
+        status_we    = Signal() # Writing a status, not a frame.
+        status_count = Signal(32)
 
         frame_end = [
-            frame_pop.eq(1),
+            frame_pop.eq(~status_we),
             busy_fifo.sink.valid.eq(1),
             NextState("IDLE"),
         ]
@@ -305,6 +323,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
             stat_fifo.source.ready.eq(frame_pop),
             busy_fifo.sink.slot.eq(host_slot),
             busy_fifo.sink.length.eq(length),
+            busy_fifo.sink.status.eq(status_we),
             read_pipe.sink.adr.eq(Cat(count, stat_fifo.source.slot)),
         ]
         self.dma_fsm = dma_fsm = FSM(reset_state="IDLE")
@@ -312,6 +331,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
             NextValue(count, 0),
             NextValue(count_max, Cat(1, (length - 1)[4:])), # Even number of words.
             NextValue(host_addr, host_addrs[host_slot]),
+            NextValue(status_we, 0),
             If(stat_fifo.source.valid,
                 # Disabled: drop.
                 If(~run,
@@ -319,7 +339,15 @@ class LiteEthMACSRAMWriter(LiteXModule):
                 ).Elif(~Array(busy)[host_slot],
                     NextState("DESC")
                 )
-            )
+            ),
+            # A status is a header alone.
+            *([If(status.valid & run,
+                status.ready.eq(1),
+                NextValue(host_addr, status.address),
+                NextValue(status_we, 1),
+                NextValue(status_count, status.count),
+                NextState("HEADER")
+            )] if with_header else [])
         )
         dma_fsm.act("DESC",
             desc_fifo.sink.valid.eq(1),
@@ -347,7 +375,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
                 desc_fifo.sink.valid.eq(read_pipe.sink.ready),
                 read_pipe.sink.valid.eq(desc_fifo.sink.ready),
                 read_pipe.sink.bypass.eq(1),
-                read_pipe.sink.data.eq(header),
+                read_pipe.sink.data.eq(Mux(status_we, status_count, header)),
                 If(desc_fifo.sink.ready & read_pipe.sink.ready,
                     NextState("HEADER-RESERVED")
                 )
@@ -358,7 +386,7 @@ class LiteEthMACSRAMWriter(LiteXModule):
                 If(read_pipe.sink.ready, *frame_end)
             )
         self.sync += [
-            If(busy_fifo.sink.valid,
+            If(busy_fifo.sink.valid & ~status_we,
                 seq.eq(seq + 1),
                 host_slot.eq(host_slot + 1),
                 If(host_slot == (nslots - 1),
@@ -372,15 +400,22 @@ class LiteEthMACSRAMWriter(LiteXModule):
         ]
 
         # PCIe DMA Done ----------------------------------------------------------------------------
-        done = Signal()
+        done       = Signal()
+        frame_done = Signal()
         self.sync += [
             done.eq(self.done), # Timings.
-            self.irq.eq(done),
-            If(done, pending_lengths[busy_fifo.source.slot].eq(busy_fifo.source.length)),
+            self.irq.eq(frame_done),
+            If(frame_done,
+                self.count.eq(self.count + 1),
+                pending_lengths[busy_fifo.source.slot].eq(busy_fifo.source.length),
+            ),
+            If(~run & drained, self.count.eq(0)),
         ]
         self.comb += [
             busy_fifo.source.ready.eq(done),
-            If(done, pending_set.eq(1 << busy_fifo.source.slot)),
+            frame_done.eq(      done & ~busy_fifo.source.status),
+            self.status_done.eq(done &  busy_fifo.source.status),
+            If(frame_done, pending_set.eq(1 << busy_fifo.source.slot)),
             # The frames in flight are done, none is waiting.
             drained.eq((used == 0) & dma_fsm.ongoing("IDLE") & ~busy_fifo.source.valid),
         ]
@@ -393,14 +428,17 @@ class LiteEthMACSRAMReader(LiteXModule):
     The software writes slot, length and the slot's host address, then start (when ``ready``). Frames
     are fetched and sent in this order. A frame is only sent once it is completely in the SRAM: the
     MAC gets it without gaps. ``level`` counts the frames started and not done, a frame is done (IRQ,
-    ``pending_slots``) once it has been read from the SRAM: its slot can be started again."""
+    ``pending_slots``, ``count``) once it has been read from the SRAM: its slot can be started again.
+
+    ``command`` does the same as slot, length and start with only one write."""
     autocsr_exclude = {"mem"} # Not on the CSR bus.
 
-    def __init__(self, depth, nslots=2):
+    def __init__(self, depth, nslots=2, with_command=False):
         self.desc   = desc   = stream.Endpoint(descriptor_layout())     # To PCIe DMA.
         self.sink   = sink   = stream.Endpoint(dma_layout(64))          # From PCIe DMA.
         self.source = source = stream.Endpoint(eth_phy_description(64)) # To MAC.
         self.irq    = Signal()                                          # To MSI.
+        self.count  = Signal(32)                                        # To Events: frames done.
 
         # Parameters.
         slotbits   = get_slot_bits(nslots)
@@ -416,6 +454,11 @@ class LiteEthMACSRAMReader(LiteXModule):
         self._pcie_host_addrs = CSRStorage(32*nslots)
         self._pending_slots   = CSRStatus(nslots)
         self._pending_clear   = CSRStorage(nslots)
+        if with_command:
+            self._command = CSRStorage(fields=[
+                CSRField("length", size=16, description="Length of the frame."),
+                CSRField("slot",   size=8,  description="Slot."),
+            ], description="Start a frame.")
 
         # Event Manager.
         self.ev      = EventManager()
@@ -444,6 +487,12 @@ class LiteEthMACSRAMReader(LiteXModule):
             self._ready.status.eq(ready),
             self._level.status.eq(level),
         ]
+        if with_command:
+            self.comb += If(self._command.re,
+                start.eq(ready),
+                cmd_fifo.sink.slot.eq(self._command.storage[16:24]),
+                cmd_fifo.sink.length.eq(self._command.storage[0:16]),
+            )
         self.sync += level.eq(level + start - done)
 
         # Fetch: Descriptors -> PCIe DMA -----------------------------------------------------------
@@ -555,13 +604,153 @@ class LiteEthMACSRAMReader(LiteXModule):
         self.sync += [
             pending.eq((pending & ~pending_clear) | pending_set),
             self.irq.eq(done),
+            self.count.eq(self.count + done),
+        ]
+
+# MAC Events ---------------------------------------------------------------------------------------
+
+class LiteEthMACEvents(LiteXModule):
+    """Interrupts on request and TX status in the host memory.
+
+    The MSI is not ordered with the writes to the host memory: it can be there before the frame it
+    signals, and a driver that sees nothing after a MSI has to read a register, or it could miss this
+    frame. Here the driver asks for each interrupt, with what it has already seen:
+
+    - ``rx_arm``: write the ``seq`` of the next frame to receive. One interrupt is sent once this
+      frame is written to the host, at once if it already is.
+    - ``tx_arm``: write a number of frames sent. One interrupt is sent once the status in the host
+      memory has reached it, at once if it already has.
+
+    A driver that does not see yet the frame of an interrupt only has to ask again: nothing is lost,
+    nothing is read. There is no interrupt between the interrupt and the next request (polling).
+
+    The RX interrupt can be delayed (moderation): ``rx_usecs`` after the frame, or when ``rx_frames``
+    frames are waiting.
+
+    The TX status (number of frames done since reset, 32-bit, in 16 bytes) is written to
+    ``status_addr`` when no RX frame is waiting, or when a quarter of the slots is done, or when an
+    interrupt is requested.
+
+    While ``enable`` is 0: no status and one interrupt per frame (drivers without support for this)."""
+    def __init__(self, writer, reader, ntxslots, sys_clk_freq):
+        self.rx_irq = Signal()
+        self.tx_irq = Signal()
+
+        # CSRs.
+        self._enable      = CSRStorage(description="Interrupts on request and TX status.")
+        self._status_addr = CSRStorage(32, description="Host address of the TX status (16 bytes, aligned).")
+        self._rx_arm      = CSRStorage(32, description="Request an interrupt once this RX frame (seq) is written.")
+        self._tx_arm      = CSRStorage(32, description="Request an interrupt once this number of TX frames is done.")
+        self._rx_usecs    = CSRStorage(10, description="Max delay of the RX interrupt (us).")
+        self._rx_frames   = CSRStorage(6,  description="RX frames waiting that end this delay.")
+        self._tx_count    = CSRStatus(32,  description="TX frames done.")
+
+        # # #
+
+        self.comb += self._tx_count.status.eq(reader.count)
+
+        # The counts are only valid while the RX is enabled, and one cycle later when compared.
+        valid   = Signal()
+        valid_r = Signal()
+        self.sync += [
+            valid.eq(writer.run & self._enable.storage),
+            valid_r.eq(valid),
+        ]
+
+        # RX ---------------------------------------------------------------------------------------
+        rx_armed   = Signal()
+        rx_waiting = Signal(32) # Frames written, not seen by the driver (signed).
+        rx_ready   = Signal()
+        rx_fire    = Signal()
+        rx_timer   = Signal(10)
+        self.tick  = tick = WaitTimer(sys_clk_freq/1e6 - 1)
+        self.comb += [
+            tick.wait.eq(~tick.done),
+            rx_ready.eq(rx_armed & valid & valid_r & ~rx_waiting[31] & (rx_waiting != 0)),
+            rx_fire.eq(rx_ready & (
+                (rx_timer        >= self._rx_usecs.storage) |
+                (rx_waiting[:31] >= self._rx_frames.storage))),
+        ]
+        self.sync += [
+            rx_waiting.eq(writer.count - self._rx_arm.storage),
+            If(~rx_ready | self._rx_arm.re,
+                rx_timer.eq(0)
+            ).Elif(tick.done,
+                rx_timer.eq(rx_timer + 1)
+            ),
+            If(rx_fire,         rx_armed.eq(0)),
+            If(self._rx_arm.re, rx_armed.eq(1)),
+        ]
+
+        # TX Status --------------------------------------------------------------------------------
+        status       = writer.status
+        written      = Signal(32) # Last count given to the writer.
+        reported     = Signal(32) # Last count written to the host.
+        written_ok   = Signal()   # Valid since enable.
+        reported_ok  = Signal()
+        status_busy  = Signal()
+        tx_new       = Signal(max=2*ntxslots + 2)
+        tx_armed     = Signal()
+        self.comb += status.address.eq(self._status_addr.storage)
+        self.sync += [
+            tx_new.eq(reader.count - written),
+            # One status at a time, with a count that can't change while it waits.
+            If(~status_busy & valid & valid_r,
+                If(~written_ok | ((tx_new != 0) & (~writer.waiting | tx_armed | (tx_new >= max(ntxslots//4, 1)))),
+                    status_busy.eq(1),
+                    status.valid.eq(1),
+                    status.count.eq(reader.count),
+                    written.eq(reader.count),
+                    written_ok.eq(1),
+                    tx_new.eq(0),
+                )
+            ),
+            If(status.ready, status.valid.eq(0)),
+            If(writer.status_done,
+                reported.eq(written),
+                reported_ok.eq(1),
+                status_busy.eq(0),
+            ),
+            If(~valid,
+                status_busy.eq(0),
+                status.valid.eq(0),
+                written_ok.eq(0),
+                reported_ok.eq(0),
+            )
+        ]
+
+        # TX ---------------------------------------------------------------------------------------
+        tx_missing = Signal(32) # Signed.
+        tx_ok      = Signal()
+        tx_fire    = Signal()
+        self.comb += tx_fire.eq(tx_armed & tx_ok & reported_ok & ~tx_missing[31])
+        self.sync += [
+            tx_missing.eq(reported - self._tx_arm.storage),
+            tx_ok.eq(reported_ok),
+            If(tx_fire,         tx_armed.eq(0)),
+            If(self._tx_arm.re, tx_armed.eq(1)),
+        ]
+
+        # IRQs -------------------------------------------------------------------------------------
+        self.sync += [
+            self.rx_irq.eq(Mux(self._enable.storage, rx_fire, writer.irq)),
+            self.tx_irq.eq(Mux(self._enable.storage, tx_fire, reader.irq)),
         ]
 
 # MAC SRAM -----------------------------------------------------------------------------------------
 
 class LiteEthMACSRAM(LiteXModule):
-    def __init__(self, depth, nrxslots, ntxslots, with_rx_header=False):
-        self.writer = LiteEthMACSRAMWriter(depth, nrxslots, with_header=with_rx_header)
-        self.reader = LiteEthMACSRAMReader(depth, ntxslots)
+    def __init__(self, depth, nrxslots, ntxslots, with_rx_header=False, with_events=False, sys_clk_freq=125e6):
+        # The driver finds the frames with the header: it has no register to read.
+        if with_events and not with_rx_header:
+            raise ValueError("The events need the RX header.")
+        self.writer = writer = LiteEthMACSRAMWriter(depth, nrxslots, with_header=with_rx_header)
+        self.reader = reader = LiteEthMACSRAMReader(depth, ntxslots, with_command=with_events)
         self.ev     = SharedIRQ(self.writer.ev, self.reader.ev)
         self.sink, self.source = self.writer.sink, self.reader.source
+
+        # To MSI.
+        self.rx_irq, self.tx_irq = writer.irq, reader.irq
+        if with_events:
+            self.events = events = LiteEthMACEvents(writer, reader, ntxslots, sys_clk_freq)
+            self.rx_irq, self.tx_irq = events.rx_irq, events.tx_irq

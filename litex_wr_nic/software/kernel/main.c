@@ -35,6 +35,7 @@
 #include <linux/cdev.h>
 #include <linux/of_net.h>
 #include <linux/etherdevice.h>
+#include <linux/ethtool.h>
 #include <linux/dma-mapping.h>
 #include <linux/random.h>
 #include <linux/bitops.h>
@@ -90,6 +91,15 @@ struct ethmac_csr_addresses {
 	uint32_t sram_reader_pcie_host_addrs_addr;
 	uint32_t sram_reader_start_addr;
 	uint32_t sram_reader_level_addr;
+	/* Only with the events */
+	uint32_t sram_reader_command_addr;
+	uint32_t sram_events_enable_addr;
+	uint32_t sram_events_status_addr_addr;
+	uint32_t sram_events_rx_arm_addr;
+	uint32_t sram_events_tx_arm_addr;
+	uint32_t sram_events_rx_usecs_addr;
+	uint32_t sram_events_rx_frames_addr;
+	uint32_t sram_events_tx_count_addr;
 };
 
 /* Structure to hold the parameters for an Ethernet MAC */
@@ -99,14 +109,16 @@ struct liteeth_params {
 	uint32_t tx_slots;
 	uint32_t rx_ring;
 	uint32_t rx_header;
+	uint32_t events;
 	uint8_t  rx_interrupt;
 	uint8_t  tx_interrupt;
 	struct ethmac_csr_addresses csrs;
 };
 
-/* RX options of the gateware, not in the headers of the images without them:
+/* Options of the gateware, not in the headers of the images without them:
  * - RX_RING:   the RX slots are used in ring order and are only reported once written.
  * - RX_HEADER: bytes before the frame in the host buffer (length in the first 16 bits), 0: none.
+ * - EVENTS:    interrupts on request, TX status in the host memory (with RX_RING and RX_HEADER).
  */
 #ifndef ETHMAC0_RX_RING
 #define ETHMAC0_RX_RING 0
@@ -126,6 +138,42 @@ struct liteeth_params {
 #ifndef ETHMAC2_RX_HEADER
 #define ETHMAC2_RX_HEADER 0
 #endif
+#ifndef ETHMAC0_EVENTS
+#define ETHMAC0_EVENTS 0
+#endif
+#ifndef ETHMAC1_EVENTS
+#define ETHMAC1_EVENTS 0
+#endif
+#ifndef ETHMAC2_EVENTS
+#define ETHMAC2_EVENTS 0
+#endif
+
+/* Define the CSR addresses of the events of an Ethernet MAC */
+#define LITEETH_EVENTS_CSRS(n)                                                                     \
+		.sram_reader_command_addr         = CSR_ETHMAC##n##_SRAM_READER_COMMAND_ADDR,         \
+		.sram_events_enable_addr          = CSR_ETHMAC##n##_SRAM_EVENTS_ENABLE_ADDR,          \
+		.sram_events_status_addr_addr     = CSR_ETHMAC##n##_SRAM_EVENTS_STATUS_ADDR_ADDR,     \
+		.sram_events_rx_arm_addr          = CSR_ETHMAC##n##_SRAM_EVENTS_RX_ARM_ADDR,          \
+		.sram_events_tx_arm_addr          = CSR_ETHMAC##n##_SRAM_EVENTS_TX_ARM_ADDR,          \
+		.sram_events_rx_usecs_addr        = CSR_ETHMAC##n##_SRAM_EVENTS_RX_USECS_ADDR,        \
+		.sram_events_rx_frames_addr       = CSR_ETHMAC##n##_SRAM_EVENTS_RX_FRAMES_ADDR,       \
+		.sram_events_tx_count_addr        = CSR_ETHMAC##n##_SRAM_EVENTS_TX_COUNT_ADDR,
+
+#if ETHMAC0_EVENTS
+#define ETHMAC0_EVENTS_CSRS LITEETH_EVENTS_CSRS(0)
+#else
+#define ETHMAC0_EVENTS_CSRS
+#endif
+#if ETHMAC1_EVENTS
+#define ETHMAC1_EVENTS_CSRS LITEETH_EVENTS_CSRS(1)
+#else
+#define ETHMAC1_EVENTS_CSRS
+#endif
+#if ETHMAC2_EVENTS
+#define ETHMAC2_EVENTS_CSRS LITEETH_EVENTS_CSRS(2)
+#else
+#define ETHMAC2_EVENTS_CSRS
+#endif
 
 /* Define the parameters and CSR addresses of an Ethernet MAC */
 #define LITEETH_PARAMS(n) {                                                                        \
@@ -134,6 +182,7 @@ struct liteeth_params {
 	.tx_slots     = ETHMAC##n##_TX_SLOTS,                                                      \
 	.rx_ring      = ETHMAC##n##_RX_RING,                                                       \
 	.rx_header    = ETHMAC##n##_RX_HEADER,                                                     \
+	.events       = ETHMAC##n##_EVENTS,                                                        \
 	.rx_interrupt = ETHMAC##n##_RX_INTERRUPT,                                                  \
 	.tx_interrupt = ETHMAC##n##_TX_INTERRUPT,                                                  \
 	.csrs = {                                                                                  \
@@ -151,6 +200,7 @@ struct liteeth_params {
 		.sram_reader_pcie_host_addrs_addr = CSR_ETHMAC##n##_SRAM_READER_PCIE_HOST_ADDRS_ADDR, \
 		.sram_reader_start_addr           = CSR_ETHMAC##n##_SRAM_READER_START_ADDR,           \
 		.sram_reader_level_addr           = CSR_ETHMAC##n##_SRAM_READER_LEVEL_ADDR,           \
+		ETHMAC##n##_EVENTS_CSRS                                                                \
 	},                                                                                         \
 }
 
@@ -172,6 +222,14 @@ static const struct liteeth_params liteeth_params[] = {
 #define LITEETH_DMA_ALIGN  512 /* The gateware rounds the DMA lengths up to 512 bytes */
 #define LITEETH_RX_LIGHT   1   /* More RX frames waiting than this: poll with the MSIs masked */
 #define LITEETH_RX_WAIT_US 50  /* Max time for a started RX DMA to land in the host memory */
+#define LITEETH_RX_USECS   10  /* Events: default delay of the RX interrupts (ethtool -C rx-usecs) */
+#define LITEETH_RX_IDLE    64  /* Events: polls without a frame before the pending slots are checked */
+
+/* Events: TX status written by the gateware to the host memory */
+struct liteeth_status {
+	__le32 tx_count;        /* Frames sent */
+	__le32 reserved[3];
+};
 
 /* Structure to hold a DMA buffer, tied to one slot of the gateware for the life of the device */
 struct liteeth_buffer {
@@ -206,6 +264,16 @@ struct liteeth_device {
 	uint64_t rx_poison;                   /* Value of the bytes not yet written by the DMA */
 	struct liteeth_buffer rx_buffer[LITEETH_MAX_SLOTS];
 
+	/* Events (see liteeth_events_poll) */
+	uint32_t events;                      /* Interrupts on request, TX status in the host memory */
+	uint32_t rx_seq;                      /* Sequence number of the next RX frame */
+	uint32_t rx_idle;                     /* Polls without a frame since the last one */
+	uint32_t rx_usecs;                    /* Max delay of the RX interrupts */
+	uint32_t rx_frames;                   /* RX frames waiting that end this delay */
+	int      irq_armed;                   /* Interrupt requested: the next one schedules NAPI */
+	struct liteeth_status *status;        /* TX status */
+	dma_addr_t status_dma;
+
 	/* Tx: ring, tx_head - tx_tail slots are owned by the gateware */
 	uint32_t num_tx_slots;                /* Number of transmission slots */
 	uint32_t tx_wake;                     /* Free slots needed to wake the queue */
@@ -213,7 +281,7 @@ struct liteeth_device {
 	uint32_t tx_head ____cacheline_aligned_in_smp; /* Frames started (start_xmit) */
 	uint32_t tx_head_slot;                /* Next slot to start */
 	uint32_t tx_length;                   /* Last value of the length register */
-	uint32_t tx_tail ____cacheline_aligned_in_smp; /* Frames completed (NAPI poll) */
+	uint32_t tx_tail ____cacheline_aligned_in_smp; /* Frames completed (NAPI poll, start_xmit with events) */
 	uint32_t tx_tail_slot;                /* Next slot to complete */
 
 	uint32_t rx_missed;                   /* Last value of the errors register (no free slot) */
@@ -349,13 +417,28 @@ static irqreturn_t litepcie_interrupt(int irq, void *data)
 	struct liteeth_device *ready[NUM_ETHMACS];
 	uint32_t mask = 0;
 	unsigned long flags;
-	int i, n = 0;
+	int i, n = 0, others = 0;
+
+	/* Events: an interrupt received while none is requested is for another interface, or its frames are
+	 * seen by the next request, at the end of the current poll */
+	for (i = 0; i < NUM_ETHMACS; i++) {
+		struct liteeth_device *liteeth_priv = litepcie_dev->liteeth_devs[i];
+
+		if (!liteeth_priv || !(liteeth_priv->irq_mask & litepcie_irq->mask))
+			continue;
+		if (!liteeth_priv->events)
+			others++;
+		else if (xchg(&liteeth_priv->irq_armed, 0))
+			napi_schedule(&liteeth_priv->napi);
+	}
+	if (!others)
+		return IRQ_HANDLED;
 
 	spin_lock_irqsave(&litepcie_dev->irq_lock, flags);
 	for (i = 0; i < NUM_ETHMACS; i++) {
 		struct liteeth_device *liteeth_priv = litepcie_dev->liteeth_devs[i];
 
-		if (!liteeth_priv || !(liteeth_priv->irq_mask & litepcie_irq->mask & litepcie_dev->irq_enable))
+		if (!liteeth_priv || liteeth_priv->events || !(liteeth_priv->irq_mask & litepcie_irq->mask & litepcie_dev->irq_enable))
 			continue;
 
 		/* Already scheduled: NAPI remembers this one (it will poll again), stop the next ones */
@@ -513,6 +596,24 @@ static int liteeth_rx_update(struct liteeth_device *liteeth_priv)
 	return 0;
 }
 
+/* Function to copy a frame of the DMA buffers and give it to the network stack */
+static void liteeth_rx_skb(struct liteeth_device *liteeth_priv, void *data, uint32_t length)
+{
+	struct net_device *netdev = liteeth_priv->netdev;
+	struct sk_buff *skb;
+
+	skb = napi_alloc_skb(&liteeth_priv->napi, length);
+	if (unlikely(!skb)) {
+		netdev->stats.rx_dropped++;
+		return;
+	}
+	skb_put_data(skb, data, length);
+	skb->protocol = eth_type_trans(skb, netdev);
+	netdev->stats.rx_packets++;
+	netdev->stats.rx_bytes += length;
+	napi_gro_receive(&liteeth_priv->napi, skb);
+}
+
 /* Function to handle the first frame of the RX queue */
 static int liteeth_rx_frame(struct liteeth_device *liteeth_priv)
 {
@@ -520,7 +621,6 @@ static int liteeth_rx_frame(struct liteeth_device *liteeth_priv)
 	uint32_t slot = liteeth_priv->rx_queue[liteeth_priv->rx_first];
 	struct liteeth_buffer *buffer = &liteeth_priv->rx_buffer[slot];
 	uint32_t length, used;
-	struct sk_buff *skb;
 
 	if (unlikely(liteeth_rx_length(liteeth_priv, slot, &length)))
 		return -ENODEV;
@@ -542,16 +642,7 @@ static int liteeth_rx_frame(struct liteeth_device *liteeth_priv)
 	} else {
 		if (liteeth_priv->rx_ring)
 			dma_sync_single_for_cpu(&liteeth_priv->litepcie_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
-		skb = napi_alloc_skb(&liteeth_priv->napi, length);
-		if (likely(skb)) {
-			skb_put_data(skb, buffer->data + liteeth_priv->rx_header, length);
-			skb->protocol = eth_type_trans(skb, netdev);
-			netdev->stats.rx_packets++;
-			netdev->stats.rx_bytes += length;
-			napi_gro_receive(&liteeth_priv->napi, skb);
-		} else {
-			netdev->stats.rx_dropped++;
-		}
+		liteeth_rx_skb(liteeth_priv, buffer->data + liteeth_priv->rx_header, length);
 	}
 
 	/* The slot is given back to the gateware by liteeth_rx_release */
@@ -568,11 +659,55 @@ static int liteeth_rx_frame(struct liteeth_device *liteeth_priv)
 
 /* Tx --------------------------------------------------------------------------------------------- */
 
+/* Function to get the number of frames sent */
+static uint32_t liteeth_tx_done(struct liteeth_device *liteeth_priv)
+{
+	if (liteeth_priv->events)
+		return le32_to_cpu(READ_ONCE(liteeth_priv->status->tx_count));
+	return READ_ONCE(liteeth_priv->tx_tail);
+}
+
 /* Function to get the number of free TX slots */
 static uint32_t liteeth_tx_free(struct liteeth_device *liteeth_priv)
 {
-	return liteeth_priv->num_tx_slots -
-		(READ_ONCE(liteeth_priv->tx_head) - READ_ONCE(liteeth_priv->tx_tail));
+	return liteeth_priv->num_tx_slots - (READ_ONCE(liteeth_priv->tx_head) - liteeth_tx_done(liteeth_priv));
+}
+
+/* Function to know if the TX ring is full (liteeth_start_xmit). The TX status is only read when its last
+ * value says that the ring is full: the gateware writes it often.
+ */
+static bool liteeth_tx_full(struct liteeth_device *liteeth_priv)
+{
+	if (liteeth_priv->events) {
+		if (likely(liteeth_priv->tx_head - liteeth_priv->tx_tail < liteeth_priv->num_tx_slots))
+			return false;
+		liteeth_priv->tx_tail = liteeth_tx_done(liteeth_priv);
+		dma_rmb();
+	}
+	return !liteeth_tx_free(liteeth_priv);
+}
+
+/* Function to request the TX interrupt that wakes the queue: sent at once if the slots are already free */
+static void liteeth_events_arm_tx(struct liteeth_device *liteeth_priv)
+{
+	litepcie_writel(liteeth_priv->litepcie_dev, liteeth_priv->csrs->sram_events_tx_arm_addr,
+		READ_ONCE(liteeth_priv->tx_head) - liteeth_priv->num_tx_slots + liteeth_priv->tx_wake);
+}
+
+/* Function to stop the queue when the ring is full. The poll can have freed slots just before it was
+ * stopped: check again (barrier paired with the one of liteeth_tx_clean).
+ */
+static void liteeth_tx_stop(struct liteeth_device *liteeth_priv)
+{
+	struct net_device *netdev = liteeth_priv->netdev;
+
+	smp_mb__before_atomic();
+	netif_stop_queue(netdev);
+	smp_mb__after_atomic();
+	if (!liteeth_tx_full(liteeth_priv))
+		netif_start_queue(netdev);
+	else if (liteeth_priv->events)
+		liteeth_events_arm_tx(liteeth_priv);
 }
 
 /* Function to start transmitting a packet on the LiteEth network device: posted writes only */
@@ -593,8 +728,8 @@ static netdev_tx_t liteeth_start_xmit(struct sk_buff *skb, struct net_device *ne
 	}
 
 	/* Should not happen: the queue is stopped when the ring is full */
-	if (unlikely(!liteeth_tx_free(liteeth_priv))) {
-		netif_stop_queue(netdev);
+	if (unlikely(liteeth_tx_full(liteeth_priv))) {
+		liteeth_tx_stop(liteeth_priv);
 		return NETDEV_TX_BUSY;
 	}
 
@@ -614,30 +749,51 @@ static netdev_tx_t liteeth_start_xmit(struct sk_buff *skb, struct net_device *ne
 	netdev->stats.tx_bytes += skb->len;
 	netdev->stats.tx_packets++;
 
-	/* The packet is freed by the poll once sent: publish it before its start */
+	/* The packet is freed by the poll once sent: publish it before its start. With events, there is no
+	 * interrupt for each frame: free it now, as it is copied. At most the frames of the ring are then not
+	 * seen by the socket limits (TCP small queues), the next ones wait in the qdisc. */
 	skb_tx_timestamp(skb);
-	buffer->skb = skb;
+	if (liteeth_priv->events)
+		dev_consume_skb_any(skb);
+	else
+		buffer->skb = skb;
 	liteeth_priv->tx_head_slot = (slot + 1 == liteeth_priv->num_tx_slots) ? 0 : slot + 1;
 	smp_store_release(&liteeth_priv->tx_head, liteeth_priv->tx_head + 1);
 
 	/* Write the necessary registers to start the transmission (the host address is already there) */
-	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_slot_addr, slot);
-	if (length != liteeth_priv->tx_length) {
-		liteeth_priv->tx_length = length;
-		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_length_addr, length);
+	if (liteeth_priv->events) {
+		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_command_addr, (slot << 16) | length);
+	} else {
+		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_slot_addr, slot);
+		if (length != liteeth_priv->tx_length) {
+			liteeth_priv->tx_length = length;
+			litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_length_addr, length);
+		}
+		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_start_addr, 1);
 	}
-	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_start_addr, 1);
 
-	/* Stop the queue when the ring is full. The poll can have freed slots just before it was stopped:
-	 * check again (barrier paired with the one of liteeth_tx_clean). */
-	if (!liteeth_tx_free(liteeth_priv)) {
-		netif_stop_queue(netdev);
-		smp_mb__after_atomic();
-		if (liteeth_tx_free(liteeth_priv))
-			netif_start_queue(netdev);
-	}
+	/* Stop the queue when the ring is full */
+	if (liteeth_tx_full(liteeth_priv))
+		liteeth_tx_stop(liteeth_priv);
 
 	return NETDEV_TX_OK;
+}
+
+/* Function to wake the queue when enough slots are free. Returns true if they are not yet. */
+static bool liteeth_tx_wake(struct liteeth_device *liteeth_priv)
+{
+	struct net_device *netdev = liteeth_priv->netdev;
+
+	/* Barrier paired with the ones of liteeth_tx_stop */
+	smp_mb();
+	if (!netif_queue_stopped(netdev))
+		return false;
+	smp_rmb();
+	if (liteeth_tx_free(liteeth_priv) < liteeth_priv->tx_wake)
+		return true;
+	if (netif_running(netdev) && netif_device_present(netdev))
+		netif_wake_queue(netdev);
+	return false;
 }
 
 /* Function to free the transmitted packets and wake the queue. The gateware sets the pending bit of a
@@ -646,7 +802,6 @@ static netdev_tx_t liteeth_start_xmit(struct sk_buff *skb, struct net_device *ne
 static int liteeth_tx_clean(struct liteeth_device *liteeth_priv, int budget)
 {
 	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
-	struct net_device *netdev = liteeth_priv->netdev;
 	uint32_t tail  = liteeth_priv->tx_tail;
 	uint32_t clear = 0;
 	uint32_t pending, head;
@@ -684,11 +839,7 @@ static int liteeth_tx_clean(struct liteeth_device *liteeth_priv, int budget)
 	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_pending_clear_addr, clear);
 	smp_store_release(&liteeth_priv->tx_tail, tail);
 
-	/* Wake the queue (barrier paired with the one of liteeth_start_xmit) */
-	smp_mb();
-	if (netif_queue_stopped(netdev) && liteeth_tx_free(liteeth_priv) >= liteeth_priv->tx_wake &&
-	    netif_running(netdev) && netif_device_present(netdev))
-		netif_wake_queue(netdev);
+	liteeth_tx_wake(liteeth_priv);
 
 	return done;
 }
@@ -785,6 +936,180 @@ gone:
 	return work_done;
 }
 
+/* Events ----------------------------------------------------------------------------------------- */
+
+/* With the events (ETHMACn_EVENTS), no register is read to receive and send:
+ * - RX: a frame is in the next slot of the ring when the header of this slot has the next sequence number.
+ * - TX: the gateware writes the number of frames sent to the host memory.
+ * - Interrupts: the driver requests each one, with the next frame it waits for. It is sent at once if this
+ *   frame is already written: a frame can't be missed between the last check and the request.
+ * An MSI can overtake the frame it signals. The poll then sees nothing and makes the same request again,
+ * which gives another MSI. There is no MSI between an interrupt and the next request: nothing to mask.
+ */
+
+/* Function to check if the next RX frame is in the host memory, and get its length */
+static bool liteeth_events_rx_ready(struct liteeth_device *liteeth_priv, uint32_t *length)
+{
+	struct liteeth_buffer *buffer = &liteeth_priv->rx_buffer[liteeth_priv->rx_next];
+	uint64_t header;
+
+	dma_sync_single_for_cpu(&liteeth_priv->litepcie_dev->dev->dev, buffer->dma, liteeth_priv->rx_header,
+		DMA_BIDIRECTIONAL);
+	/* Length (16-bit), flags (16-bit, bit 0: valid), sequence number (32-bit) */
+	header = le64_to_cpu(READ_ONCE(*(__le64 *)buffer->data));
+	if (!(header & BIT(16)) || (header >> 32) != liteeth_priv->rx_seq)
+		return false;
+	dma_rmb();
+	*length = header & 0xffff;
+	return true;
+}
+
+/* Function to go to the next RX slot. The slots are given back by quarters: the headers stay as they are,
+ * their sequence numbers are old ones.
+ */
+static void liteeth_events_rx_next(struct liteeth_device *liteeth_priv)
+{
+	liteeth_priv->rx_done |= BIT(liteeth_priv->rx_next);
+	liteeth_priv->rx_next  = (liteeth_priv->rx_next + 1 == liteeth_priv->num_rx_slots) ? 0 : liteeth_priv->rx_next + 1;
+	liteeth_priv->rx_seq++;
+	if (!(liteeth_priv->rx_next % liteeth_priv->rx_batch))
+		liteeth_rx_release(liteeth_priv);
+}
+
+/* Function to receive the next frame, if any */
+static bool liteeth_events_rx(struct liteeth_device *liteeth_priv)
+{
+	struct liteeth_buffer *buffer = &liteeth_priv->rx_buffer[liteeth_priv->rx_next];
+	struct device *dev = &liteeth_priv->litepcie_dev->dev->dev;
+	struct net_device *netdev = liteeth_priv->netdev;
+	uint32_t length;
+
+	if (!liteeth_events_rx_ready(liteeth_priv, &length))
+		return false;
+
+	if (unlikely(length < ETH_HLEN || length > liteeth_priv->slot_size - liteeth_priv->rx_header)) {
+		netdev->stats.rx_length_errors++;
+		netdev->stats.rx_errors++;
+	} else {
+		dma_sync_single_for_cpu(dev, buffer->dma, liteeth_priv->rx_header + length, DMA_BIDIRECTIONAL);
+		liteeth_rx_skb(liteeth_priv, buffer->data + liteeth_priv->rx_header, length);
+		dma_sync_single_for_device(dev, buffer->dma, liteeth_priv->rx_header + length, DMA_BIDIRECTIONAL);
+	}
+	liteeth_events_rx_next(liteeth_priv);
+	return true;
+}
+
+/* Function to check that a frame written is seen, after many polls without one: a header that never comes
+ * (failed write) would give interrupts without end. The read also pushes the frame to the host memory.
+ */
+static void liteeth_events_rx_check(struct liteeth_device *liteeth_priv)
+{
+	uint32_t pending, length;
+
+	if (liteeth_read(liteeth_priv, liteeth_priv->csrs->sram_writer_pending_slots_addr, &pending))
+		return;
+	if (!(pending & BIT(liteeth_priv->rx_next)) || liteeth_events_rx_ready(liteeth_priv, &length))
+		return;
+	netdev_warn_once(liteeth_priv->netdev, "RX slot %u without its header, dropped\n", liteeth_priv->rx_next);
+	liteeth_priv->netdev->stats.rx_fifo_errors++;
+	liteeth_priv->netdev->stats.rx_errors++;
+	liteeth_events_rx_next(liteeth_priv);
+}
+
+/* NAPI poll function, with events */
+static int liteeth_events_poll(struct napi_struct *napi, int budget)
+{
+	struct liteeth_device  *liteeth_priv = container_of(napi, struct liteeth_device, napi);
+	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
+	uint32_t seq;
+	int work_done = 0;
+
+	liteeth_tx_wake(liteeth_priv);
+
+	/* Netpoll: TX only */
+	if (unlikely(!budget))
+		return 0;
+
+	while (work_done < budget && liteeth_events_rx(liteeth_priv))
+		work_done++;
+	if (work_done) {
+		liteeth_priv->rx_idle = 0;
+	} else if (unlikely(++liteeth_priv->rx_idle >= LITEETH_RX_IDLE)) {
+		liteeth_priv->rx_idle = 0;
+		liteeth_events_rx_check(liteeth_priv);
+	}
+	liteeth_rx_release(liteeth_priv);
+	if (work_done >= budget)
+		return budget;
+
+	/* Not completed: NAPI polls again, now or later (napi_defer_hard_irqs / gro_flush_timeout) */
+	seq = liteeth_priv->rx_seq;
+	if (!napi_complete_done(napi, work_done))
+		return work_done;
+
+	/* Request the next interrupt. Another poll can already run (on another CPU): its own request comes
+	 * then after this one, or this one only gives an interrupt too early. */
+	xchg(&liteeth_priv->irq_armed, 1);
+	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_rx_arm_addr, seq);
+
+	/* A TX interrupt received before irq_armed was set has been ignored: request it again */
+	if (liteeth_tx_wake(liteeth_priv))
+		liteeth_events_arm_tx(liteeth_priv);
+
+	return work_done;
+}
+
+/* Function to set the moderation of the RX interrupts */
+static void liteeth_events_set_coalesce(struct liteeth_device *liteeth_priv)
+{
+	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
+
+	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_rx_usecs_addr,  liteeth_priv->rx_usecs);
+	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_rx_frames_addr, liteeth_priv->rx_frames);
+}
+
+/* Function to prepare the events (NAPI, interrupts and reception disabled) */
+static void liteeth_events_open(struct liteeth_device *liteeth_priv)
+{
+	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
+	int i;
+
+	/* The sequence numbers restart from 0: remove the ones of the last time */
+	for (i = 0; i < liteeth_priv->num_rx_slots; i++) {
+		memset(liteeth_priv->rx_buffer[i].data, 0, liteeth_priv->rx_header);
+		dma_sync_single_for_device(&litepcie_dev->dev->dev, liteeth_priv->rx_buffer[i].dma,
+			liteeth_priv->rx_header, DMA_BIDIRECTIONAL);
+	}
+	liteeth_priv->rx_seq    = 0;
+	liteeth_priv->rx_idle   = 0;
+	liteeth_priv->irq_armed = 0;
+
+	/* The gateware counts the TX frames since its reset */
+	liteeth_read(liteeth_priv, liteeth_priv->csrs->sram_events_tx_count_addr, &liteeth_priv->tx_tail);
+	WRITE_ONCE(liteeth_priv->status->tx_count, cpu_to_le32(liteeth_priv->tx_tail));
+
+	liteeth_events_set_coalesce(liteeth_priv);
+	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_status_addr_addr, lower_32_bits(liteeth_priv->status_dma));
+	litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_enable_addr, 1);
+}
+
+/* Function to repair the TX status when its last write is missing (TX timeout): nothing else would write it
+ * again while the queue is stopped. A write of the gateware can come at the same time: keep it.
+ */
+static void liteeth_events_tx_repair(struct liteeth_device *liteeth_priv)
+{
+	uint32_t count;
+	__le32 status;
+
+	/* The read of the register pushes the status written before it to the host memory */
+	if (liteeth_read(liteeth_priv, liteeth_priv->csrs->sram_events_tx_count_addr, &count))
+		return;
+	status = READ_ONCE(liteeth_priv->status->tx_count);
+	netdev_warn(liteeth_priv->netdev, "TX timeout: %u frames sent, %u in the TX status\n", count, le32_to_cpu(status));
+	if ((int32_t)(count - le32_to_cpu(status)) > 0)
+		cmpxchg(&liteeth_priv->status->tx_count, status, cpu_to_le32(count));
+}
+
 /* NetDev ----------------------------------------------------------------------------------------- */
 
 /* Function to schedule a poll out of an interrupt */
@@ -801,7 +1126,7 @@ static void liteeth_schedule(struct liteeth_device *liteeth_priv)
 static void liteeth_drain(struct liteeth_device *liteeth_priv)
 {
 	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
-	uint32_t pending;
+	uint32_t pending, level;
 	int i, idle = 0;
 
 	/* Disable the SRAM writer: the frames already in its FIFO still come */
@@ -812,10 +1137,19 @@ static void liteeth_drain(struct liteeth_device *liteeth_priv)
 			break;
 		if (pending)
 			litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_writer_pending_clear_addr, pending);
-		liteeth_tx_clean(liteeth_priv, 0);
-		idle = (pending || liteeth_priv->tx_tail != liteeth_priv->tx_head) ? 0 : idle + 1;
+		if (liteeth_priv->events) {
+			level = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_reader_level_addr);
+		} else {
+			liteeth_tx_clean(liteeth_priv, 0);
+			level = liteeth_priv->tx_head - liteeth_priv->tx_tail;
+		}
+		idle = (pending || level) ? 0 : idle + 1;
 		usleep_range(50, 100);
 	}
+
+	/* No TX status anymore */
+	if (liteeth_priv->events)
+		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_events_enable_addr, 0);
 
 	/* The RX queue starts from empty slots at the next open */
 	liteeth_priv->rx_first = 0;
@@ -831,6 +1165,7 @@ static int liteeth_open(struct net_device *netdev)
 {
 	struct liteeth_device *liteeth_priv = netdev_priv(netdev);
 	struct litepcie_device *litepcie_dev = liteeth_priv->litepcie_dev;
+	uint32_t level;
 	int i;
 
 	/* Give the buffers to the gateware */
@@ -848,13 +1183,20 @@ static int liteeth_open(struct net_device *netdev)
 			lower_32_bits(liteeth_priv->tx_buffer[i].dma));
 	liteeth_priv->tx_length = 0;
 
+	/* Read the level before the TX count (liteeth_events_open): frames of a stuck TX can still be sent
+	 * now, and the count is only the final one when no frame was left before it is read. */
+	level = litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_reader_level_addr);
+	if (liteeth_priv->events)
+		liteeth_events_open(liteeth_priv);
+
 	/* No frame left in the gateware: restart the TX ring, whatever happened before. Else it goes on
 	 * from the last stop: if it is still full, the poll will wake the queue. */
-	if (!litepcie_readl(litepcie_dev, liteeth_priv->csrs->sram_reader_level_addr)) {
+	if (!level) {
 		litepcie_writel(litepcie_dev, liteeth_priv->csrs->sram_reader_pending_clear_addr, 0xffffffff);
-		liteeth_priv->tx_head      = 0;
+		if (!liteeth_priv->events)
+			liteeth_priv->tx_tail = 0;
+		liteeth_priv->tx_head      = liteeth_priv->tx_tail;
 		liteeth_priv->tx_head_slot = 0;
-		liteeth_priv->tx_tail      = 0;
 		liteeth_priv->tx_tail_slot = 0;
 	}
 
@@ -881,6 +1223,7 @@ static int liteeth_stop(struct net_device *netdev)
 	/* Disable NAPI, then the interrupts (the poll can unmask them) */
 	napi_disable(&liteeth_priv->napi);
 	liteeth_irq_mask(liteeth_priv);
+	WRITE_ONCE(liteeth_priv->irq_armed, 0);
 
 	/* Stop the queue (and wait for liteeth_start_xmit) after NAPI, as the poll can wake it, and indicate
 	 * that the carrier is off */
@@ -922,6 +1265,9 @@ static void liteeth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	litepcie_writel(litepcie_dev, CSR_PCIE_MSI_ENABLE_ADDR, litepcie_dev->irq_enable);
 	spin_unlock_irqrestore(&litepcie_dev->irq_lock, flags);
 
+	if (liteeth_priv->events)
+		liteeth_events_tx_repair(liteeth_priv);
+
 	/* The gateware can't drop the frames it was given: poll in case an MSI was lost, this frees the
 	 * frames sent, unmasks the MSIs and wakes the queue. */
 	napi_schedule(&liteeth_priv->napi);
@@ -945,6 +1291,45 @@ static void liteeth_get_stats64(struct net_device *netdev, struct rtnl_link_stat
 	netdev_stats_to_stats64(stats, &netdev->stats);
 	stats->rx_missed_errors = READ_ONCE(liteeth_priv->rx_missed);
 }
+
+/* Functions to get and set the moderation of the RX interrupts (events) */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#define LITEETH_COALESCE_ARGS struct net_device *netdev, struct ethtool_coalesce *ec
+#else
+#define LITEETH_COALESCE_ARGS struct net_device *netdev, struct ethtool_coalesce *ec, \
+	struct kernel_ethtool_coalesce *kernel_ec, struct netlink_ext_ack *extack
+#endif
+
+static int liteeth_get_coalesce(LITEETH_COALESCE_ARGS)
+{
+	struct liteeth_device *liteeth_priv = netdev_priv(netdev);
+
+	ec->rx_coalesce_usecs       = liteeth_priv->rx_usecs;
+	ec->rx_max_coalesced_frames = liteeth_priv->rx_frames;
+	return 0;
+}
+
+static int liteeth_set_coalesce(LITEETH_COALESCE_ARGS)
+{
+	struct liteeth_device *liteeth_priv = netdev_priv(netdev);
+
+	/* 10-bit register. Half of the slots stay free for the frames received during the interrupt. */
+	if (ec->rx_coalesce_usecs > 1000)
+		return -EINVAL;
+	liteeth_priv->rx_usecs  = ec->rx_coalesce_usecs;
+	liteeth_priv->rx_frames = clamp(ec->rx_max_coalesced_frames, 1u, max(liteeth_priv->num_rx_slots / 2, 1u));
+	if (netif_running(netdev))
+		liteeth_events_set_coalesce(liteeth_priv);
+	return 0;
+}
+
+/* Ethtool operations for LiteEth (events) */
+static const struct ethtool_ops liteeth_events_ethtool_ops = {
+	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS | ETHTOOL_COALESCE_RX_MAX_FRAMES,
+	.get_link                  = ethtool_op_get_link,
+	.get_coalesce              = liteeth_get_coalesce,
+	.set_coalesce              = liteeth_set_coalesce,
+};
 
 /* Net device operations for LiteEth */
 static const struct net_device_ops liteeth_netdev_ops = {
@@ -972,6 +1357,9 @@ static void liteeth_free_buffers(struct liteeth_device *liteeth_priv)
 		liteeth_priv->rx_buffer[i].data = NULL;
 		liteeth_priv->tx_buffer[i].data = NULL;
 	}
+	if (liteeth_priv->status)
+		dma_free_coherent(dev, sizeof(*liteeth_priv->status), liteeth_priv->status, liteeth_priv->status_dma);
+	liteeth_priv->status = NULL;
 }
 
 /* Function to allocate the DMA buffers of a LiteEth device */
@@ -992,6 +1380,11 @@ static int liteeth_alloc_buffers(struct liteeth_device *liteeth_priv)
 
 		buffer->data = dma_alloc_noncoherent(dev, liteeth_priv->slot_size, &buffer->dma, DMA_TO_DEVICE, GFP_KERNEL);
 		if (!buffer->data)
+			goto fail;
+	}
+	if (liteeth_priv->events) {
+		liteeth_priv->status = dma_alloc_coherent(dev, sizeof(*liteeth_priv->status), &liteeth_priv->status_dma, GFP_KERNEL);
+		if (!liteeth_priv->status)
 			goto fail;
 	}
 	return 0;
@@ -1050,6 +1443,14 @@ static int liteeth_init(struct litepcie_device *litepcie_dev, int index)
 	liteeth_priv->rx_header = params->rx_header;
 	liteeth_priv->tx_wake   = max(params->tx_slots / 4, 1u);
 
+	/* Events: wake the TX queue with half of the slots free (one interrupt per wake), interrupt when half
+	 * of the RX slots are used at the latest */
+	liteeth_priv->events    = params->events;
+	liteeth_priv->rx_usecs  = LITEETH_RX_USECS;
+	liteeth_priv->rx_frames = max(params->rx_slots / 2, 1u);
+	if (liteeth_priv->events)
+		liteeth_priv->tx_wake = max(params->tx_slots / 2, 1u);
+
 	/* Allocate the DMA buffers */
 	err = liteeth_alloc_buffers(liteeth_priv);
 	if (err) {
@@ -1073,6 +1474,8 @@ static int liteeth_init(struct litepcie_device *litepcie_dev, int index)
 	/* Set the network device operations and watchdog timeout */
 	netdev->netdev_ops     = &liteeth_netdev_ops;
 	netdev->watchdog_timeo = 5 * HZ;
+	if (liteeth_priv->events)
+		netdev->ethtool_ops = &liteeth_events_ethtool_ops;
 
 	/* The packets are copied: take them in fragments and compute their checksum in the same pass. This
 	 * also lets the stack segment late (GSO). */
@@ -1081,9 +1484,9 @@ static int liteeth_init(struct litepcie_device *litepcie_dev, int index)
 
 	/* Add NAPI to the network device */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
-	netif_napi_add(netdev, &liteeth_priv->napi, liteeth_napi_poll, 64);
+	netif_napi_add(netdev, &liteeth_priv->napi, liteeth_priv->events ? liteeth_events_poll : liteeth_napi_poll, 64);
 #else
-	netif_napi_add(netdev, &liteeth_priv->napi, liteeth_napi_poll);
+	netif_napi_add(netdev, &liteeth_priv->napi, liteeth_priv->events ? liteeth_events_poll : liteeth_napi_poll);
 #endif
 	litepcie_dev->liteeth_devs[index] = liteeth_priv;
 

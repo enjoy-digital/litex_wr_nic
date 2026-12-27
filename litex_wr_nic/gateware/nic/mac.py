@@ -17,10 +17,15 @@ from litex_wr_nic.gateware.nic.sram import LiteEthMACSRAM, rx_header_length
 
 class LiteEthMACPCIeInterface(LiteXModule):
     """MAC interface with its packet SRAMs connected to the PCIe DMAs instead of a Wishbone bus."""
-    def __init__(self, nrxslots, ntxslots, eth_mtu=eth_mtu_default, with_rx_header=False):
+    def __init__(self, nrxslots, ntxslots, eth_mtu=eth_mtu_default, with_rx_header=False,
+        with_events=False, sys_clk_freq=125e6):
         depth = (eth_mtu + 7)//8
         assert 8*depth + rx_header_length <= 2**bits_for(eth_mtu) # RX frame + header in a host slot.
-        self.sram = LiteEthMACSRAM(depth, nrxslots, ntxslots, with_rx_header=with_rx_header)
+        self.sram = LiteEthMACSRAM(depth, nrxslots, ntxslots,
+            with_rx_header = with_rx_header,
+            with_events    = with_events,
+            sys_clk_freq   = sys_clk_freq,
+        )
         self.sink, self.source = self.sram.sink, self.sram.source
 
     def connect_dma(self, dma):
@@ -45,21 +50,26 @@ class LiteEthPCIeMAC(LiteXModule):
 
     - rx_ring  : 1: the RX slots are used in ring order.
     - rx_header: bytes of the header before the frame in the RX host buffers, 0: no header.
+    - events   : 1: interrupts on request and TX status in the host memory (LiteEthMACEvents).
     """
     def __init__(self, phy, nrxslots, ntxslots, eth_mtu=eth_mtu_default, with_sys_datapath=False,
-        with_rx_header=False):
+        with_rx_header=False, with_events=False, sys_clk_freq=125e6):
         self.rx_slots  = CSRConstant(nrxslots)
         self.tx_slots  = CSRConstant(ntxslots)
         self.slot_size = CSRConstant(2**bits_for(eth_mtu))
         self.rx_ring   = CSRConstant(1)
         self.rx_header = CSRConstant(rx_header_length if with_rx_header else 0)
+        self.events    = CSRConstant(int(with_events))
 
         self.core = LiteEthMACCore(phy,
             dw                = 64,
             with_sys_datapath = with_sys_datapath,
             eth_mtu           = eth_mtu,
         )
-        self.interface = LiteEthMACPCIeInterface(nrxslots, ntxslots, eth_mtu, with_rx_header)
+        self.interface = LiteEthMACPCIeInterface(nrxslots, ntxslots, eth_mtu, with_rx_header,
+            with_events  = with_events,
+            sys_clk_freq = sys_clk_freq,
+        )
         self.ev        = self.interface.sram.ev
         self.comb += [
             self.interface.source.connect(self.core.sink),

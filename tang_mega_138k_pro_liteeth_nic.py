@@ -192,7 +192,7 @@ TANG_SFP_PHYS  = ["1000basex", "2500basex"]
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False, with_rx_header=True):
+        with_spi_flash=False, with_rx_header=True, with_events=False):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -334,7 +334,7 @@ class BaseSoC(LiteXWRNICSoC):
             # PERST# has no pull-up on the dock: standalone it would float and hold the NIC in reset.
             platform.toolchain.additional_cst_commands.append('IO_PORT "pcie_rst_n" PULL_MODE=UP;')
             self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, with_ptm=False,
-                with_rx_header=with_rx_header)
+                with_rx_header=with_rx_header, with_events=with_events)
             # The GW5 SerDes needs a configuration (csr) for its PCIe quad; the LitePCIe IP has
             # none yet, so it is given here. serdesRetiming relaxes the hard-block paths.
             platform.toolchain.options["serdesRetiming"] = 1
@@ -450,6 +450,8 @@ def main():
         sfp_phys      = TANG_SFP_PHYS)
     parser.add_argument("--with-pcie",  action="store_true",
         help="PCIe NIC on the dock's PCIe x4 edge, one NIC interface per --eth-ports port.")
+    parser.add_argument("--with-events", action="store_true",
+        help="Interrupts on request and TX status in the host memory (LiteEthMACEvents), with --with-pcie (not verified on hardware).")
     parser.add_argument("--no-rx-header", action="store_true",
         help="Do not write the frame length before the RX frames in the host buffers (for a driver without support for it).")
     parser.add_argument("--pcie-serdes-csr", default=None,
@@ -470,7 +472,7 @@ def main():
         soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
-            with_rx_header=not args.no_rx_header,
+            with_rx_header=not args.no_rx_header, with_events=args.with_events,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))

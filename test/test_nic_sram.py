@@ -13,7 +13,7 @@ import pytest
 from migen import run_simulation
 from migen.sim import passive
 
-from litex_wr_nic.gateware.nic.sram import LiteEthMACSRAMReader, LiteEthMACSRAMWriter
+from litex_wr_nic.gateware.nic.sram import LiteEthMACSRAM, LiteEthMACSRAMReader, LiteEthMACSRAMWriter
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -570,3 +570,210 @@ def test_reader_zero_length():
         assert mac.frames == [frame(8), frame(20)]
 
     run_simulation(dut, [bench(), dma.requests(), dma.data(), mac.generator()])
+
+# Events -------------------------------------------------------------------------------------------
+
+status_addr = 0x8000
+
+class EventsBench:
+    """Both SRAMs with the events, and the DMA/MAC models."""
+    def __init__(self, nslots=4, sys_clk_freq=10e6):
+        self.dut    = LiteEthMACSRAM(8, nslots, nslots, with_rx_header=True, with_events=True, sys_clk_freq=sys_clk_freq)
+        self.events = self.dut.events
+        self.rx_dma = DMAWriterModel(self.dut.writer)
+        self.memory = {0x1000*(i + 1): frame(64, i) for i in range(nslots)}
+        self.tx_dma = DMAReaderModel(self.dut.reader, self.memory)
+        self.mac    = MACModel(self.dut.reader)
+        self.cycle  = 0
+        self.irqs   = {"rx": [], "tx": []} # Cycles.
+
+    @passive
+    def monitor(self):
+        while True:
+            yield
+            self.cycle += 1
+            for name, irq in [("rx", self.dut.rx_irq), ("tx", self.dut.tx_irq)]:
+                if (yield irq):
+                    self.irqs[name].append(self.cycle)
+
+    def enable(self, events=1, usecs=0, frames=0):
+        addrs = host_addrs([0x1000*(i + 1) for i in range(4)])
+        yield self.dut.writer._pcie_host_addrs.storage.eq(addrs)
+        yield self.dut.reader._pcie_host_addrs.storage.eq(addrs)
+        yield self.events._status_addr.storage.eq(status_addr)
+        yield self.events._rx_usecs.storage.eq(usecs)
+        yield self.events._rx_frames.storage.eq(frames)
+        yield self.events._enable.storage.eq(events)
+        yield self.dut.writer._enable.storage.eq(1)
+        yield from self.idle(4)
+
+    def idle(self, n=60):
+        for _ in range(n):
+            yield
+
+    def tx(self, slot, length=64):
+        yield from pulse(self.dut.reader._command, (slot << 16) | length)
+
+    def tx_status(self):
+        return int.from_bytes(self.rx_dma.read(status_addr, 4), "little")
+
+    def run(self, bench):
+        run_simulation(self.dut, [bench, self.monitor(), self.rx_dma.generator(), self.tx_dma.requests(),
+            self.tx_dma.data(), self.mac.generator()])
+
+def test_events_need_header():
+    with pytest.raises(ValueError):
+        LiteEthMACSRAM(8, 4, 4, with_events=True)
+
+def test_events_disabled():
+    # As without the events: an interrupt for each frame, no status.
+    b = EventsBench()
+    def bench():
+        yield from b.enable(events=0)
+        yield from pulse(b.events._rx_arm, 0)
+        yield from pulse(b.events._tx_arm, 1)
+        for n in range(3):
+            yield from send(b.dut.sink, frame(60, n))
+            yield from b.tx(n)
+            yield from b.idle(100)
+        assert len(b.irqs["rx"]) == 3 and len(b.irqs["tx"]) == 3
+        assert status_addr not in b.rx_dma.memory
+    b.run(bench())
+
+def test_events_rx_arm():
+    b = EventsBench()
+    def bench():
+        yield from b.enable()
+        irqs = b.irqs["rx"]
+        # Not requested.
+        yield from send(b.dut.sink, frame(60, 0))
+        yield from b.idle()
+        assert len(irqs) == 0
+        # Requested for a frame already written: at once, only once.
+        yield from pulse(b.events._rx_arm, 0)
+        yield from b.idle()
+        assert len(irqs) == 1
+        yield from send(b.dut.sink, frame(60, 1))
+        yield from b.idle()
+        assert len(irqs) == 1
+        # The driver has not seen the frames: it only has to ask again.
+        for n in range(2, 5):
+            yield from pulse(b.events._rx_arm, 1)
+            yield from b.idle()
+            assert len(irqs) == n
+        # Requested for the next frame: once it is written.
+        yield from pulse(b.events._rx_arm, 2)
+        yield from b.idle()
+        assert len(irqs) == 4
+        b.rx_dma.hold = True
+        yield from send(b.dut.sink, frame(60, 2))
+        yield from b.idle()
+        assert len(irqs) == 4
+        b.rx_dma.hold = False
+        while len(irqs) == 4:
+            yield
+        assert b.rx_dma.read(0x3004, 4) == (2).to_bytes(4, "little")
+        yield from b.idle()
+        assert len(irqs) == 5
+    b.run(bench())
+
+def test_events_rx_moderation():
+    b = EventsBench(sys_clk_freq=10e6)
+    def bench():
+        yield from b.enable(usecs=20, frames=3)
+        irqs = b.irqs["rx"]
+        # After the delay.
+        yield from pulse(b.events._rx_arm, 0)
+        yield from send(b.dut.sink, frame(60, 0))
+        start = b.cycle
+        yield from b.idle(300)
+        assert len(irqs) == 1 and 190 <= irqs[0] - start <= 240
+        # Or as soon as enough frames are waiting.
+        yield from pulse(b.events._rx_arm, 1)
+        for n in range(1, 4):
+            assert len(irqs) == 1
+            yield from send(b.dut.sink, frame(60, n))
+            yield from b.idle(40)
+        assert len(irqs) == 2 and irqs[1] - start < 500
+    b.run(bench())
+
+def test_events_tx():
+    b = EventsBench()
+    def bench():
+        yield from b.enable()
+        yield from b.idle()
+        assert b.tx_status() == 0 # Written when enabled.
+        irqs = b.irqs["tx"]
+        for n in range(4):
+            yield from b.tx(n)
+            yield
+        yield from pulse(b.events._tx_arm, 3)
+        while not irqs:
+            yield
+        assert b.tx_status() >= 3 # In the host memory before the interrupt.
+        yield from b.idle(100)
+        assert b.tx_status() == 4 and len(irqs) == 1
+        assert b.mac.frames == [frame(64, n) for n in range(4)]
+        # Already reached.
+        yield from pulse(b.events._tx_arm, 4)
+        yield from b.idle()
+        assert len(irqs) == 2
+        yield from pulse(b.events._tx_arm, 5)
+        yield from b.idle()
+        assert len(irqs) == 2
+        # RX frames always waiting: the status is still written. It does not count as a frame.
+        yield from b.tx(0)
+        for n in range(4):
+            yield from send(b.dut.sink, frame(64, n))
+        yield from b.idle(200)
+        assert len(irqs) == 3 and b.tx_status() == 5
+        for n in range(4):
+            assert b.rx_dma.read(0x1000*(n + 1) + 4, 4)   == n.to_bytes(4, "little")
+            assert b.rx_dma.read(0x1000*(n + 1) + 16, 64) == frame(64, n)
+        assert (yield b.dut.writer._pending_slots.status) == 0b1111
+        assert (yield b.events._tx_count.status) == 5
+    b.run(bench())
+
+def test_events_restart():
+    b = EventsBench()
+    def bench():
+        yield from b.enable()
+        for n in range(3):
+            yield from send(b.dut.sink, frame(60, n))
+        yield from b.tx(0)
+        yield from b.idle(200)
+        yield from pulse(b.events._rx_arm, 3)
+        yield from pulse(b.events._tx_arm, 2)
+        # Stopped with a status being written: reported in the pending slots.
+        yield from b.tx(1)
+        while not (yield b.dut.writer.status.valid):
+            yield
+        b.rx_dma.hold = True
+        yield from b.idle()
+        yield b.dut.writer._enable.storage.eq(0)
+        yield from b.idle(4)
+        assert (yield b.dut.writer._pending_slots.status) & 1
+        yield from pulse(b.dut.writer._pending_clear, 0xf)
+        yield from b.idle(4)
+        assert (yield b.dut.writer._pending_slots.status) == 0b0001
+        b.rx_dma.hold = False
+        yield from b.idle()
+        assert (yield b.dut.writer._pending_slots.status) == 0
+        # No status while disabled.
+        ndescs = len(b.rx_dma.descs)
+        yield from b.tx(2)
+        yield from b.idle(100)
+        assert len(b.rx_dma.descs) == ndescs
+        b.irqs["rx"].clear()
+        # The requests of before are not for the new sequence numbers.
+        yield b.dut.writer._enable.storage.eq(1)
+        yield from b.idle()
+        assert b.tx_status() == 3
+        yield from send(b.dut.sink, frame(60, 7))
+        yield from b.idle()
+        assert b.irqs["rx"] == []
+        yield from pulse(b.events._rx_arm, 0)
+        yield from b.idle()
+        assert len(b.irqs["rx"]) == 1
+        assert b.rx_dma.read(0x1000, 8) == bytes([60, 0, 1, 0, 0, 0, 0, 0])
+    b.run(bench())
