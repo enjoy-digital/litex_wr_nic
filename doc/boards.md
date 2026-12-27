@@ -204,7 +204,7 @@ host, without a JTAG cable (`tools/tang_flash.py` must be next to it; root, the
 NIC driver can stay loaded except for `--reload`):
 
 ```sh
-python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv --info
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv # Contents, boot status.
 python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv \
     --bin <new image>/gateware/sqrl_acorn_operational.bin --reload
 ```
@@ -213,19 +213,23 @@ The flash holds two images, which every build produces:
 
 | Offset | File | Role |
 | --- | --- | --- |
-| 0x000000 | `sqrl_acorn_fallback.bin` | Started first, jumps to the operational image; runs itself when that one fails (CRC error, watchdog) |
+| 0x000000 | `sqrl_acorn_fallback.bin` | Started first, jumps to the operational image; runs itself when that one does not configure (CRC error, 2 s watchdog) |
 | 0x400000 | `sqrl_acorn_operational.bin` | The image that updates replace |
 
-An update only writes the operational image, so an interrupted one, or a file
-that does not configure the FPGA, leaves a board that still starts with flash
-access. An image that configures but whose PCIe does not work is not detected and
-needs JTAG. The tool refuses files built for another FPGA or for the other place,
-and an update when there is no fallback image at 0.
+An update only writes the operational image, so an interrupted one leaves a board
+that still starts with flash access. An image that configures but does not work on
+PCIe is not detected and needs JTAG. The tool checks files and flash contents with
+the bitstream's own CRC and refuses files built for another FPGA, for the other
+place or without `--with-spi-flash` (marked with USR_ACCESS), and an update
+without a complete fallback image at 0. After `--reload` it reads the boot status
+and fails when the fallback image runs. The fallback image loads in x1 after the
+watchdog: after a cold boot it may appear on PCIe only after a rescan.
 
 To install both images the first time, either `--build --flash --with-spi-flash`
 over JTAG, or, from an image with the option loaded in RAM (`--load`), the tool
 with `--fallback <image>/gateware/sqrl_acorn_fallback.bin` as well (`--dump`
-saves the previous contents first). The fallback image must have the option too.
+saves the previous contents first). While the fallback image is written the flash
+has no boot image: do not power cycle, and rerun the command if it fails.
 
 ### Acorn baseboards
 

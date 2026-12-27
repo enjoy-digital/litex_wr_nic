@@ -94,6 +94,21 @@ ACORN_SFP_REFCLKS = {
 # Flash offset of the operational image (NEXT_CONFIG_ADDR of the platform's fallback image).
 OPERATIONAL_OFFSET = 0x00400000
 
+# USR_ACCESS of the images with SPI flash access ("LXFL"): tools/acorn_flash.py refuses the others,
+# which would leave the board without a way to update its flash over PCIe.
+FLASH_ACCESS_ID = 0x4c58464c
+
+def set_flash_image_options(platform):
+    """Mark the bitstreams, and set the configuration watchdog of the multiboot pair to 2 s: the
+    platform's 0.5 s is about the load time of a 4 MB image (x4, 16 MHz)."""
+    toolchain = platform.toolchain
+    toolchain.bitstream_commands.append(
+        f"set_property BITSTREAM.CONFIG.USR_ACCESS 0x{FLASH_ACCESS_ID:08x} [current_design]")
+    timer = [c for c in toolchain.additional_commands if "BITSTREAM.CONFIG.TIMER_CFG" in c]
+    assert len(timer) == 1
+    toolchain.additional_commands[toolchain.additional_commands.index(timer[0])] = (
+        "set_property BITSTREAM.CONFIG.TIMER_CFG 0x0007ef40 [current_design]")
+
 class BaseSoC(LiteXWRNICSoC):
     # No White Rabbit here: the SPI flash access takes CSR locations LiteXWRNICSoC reserves for it (all
     # 32 are reserved or used otherwise); the other CSRs keep their addresses.
@@ -191,6 +206,7 @@ class BaseSoC(LiteXWRNICSoC):
             self.icap.add_timing_constraints(platform, sys_clk_freq, self.crg.cd_sys.clk)
             self.reload = FPGAReload(sys_clk_freq)
             self.comb += self.icap.reload.eq(self.reload.active)
+            set_flash_image_options(platform)
 
         # Ethernet ---------------------------------------------------------------------------------
 

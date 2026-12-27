@@ -95,19 +95,32 @@ class SPIFlash:
         # SCK = sys/(2*(divisor+1)). At 75 MHz the build default (2, 12.5 MHz) reads one bit early
         # (JEDEC ID 0xf7a00c for 0xef4018); 4 (7.5 MHz) reads correctly.
         bus.regs.spiflash_phy_clk_divisor.write(divisor)
+        self.regs["master_cs"].write(0) # An interrupted run can leave the flash selected.
+
+    def _wait_rx(self, ready, timeout=5.0):
+        t = time.time()
+        while True:
+            status = self.regs["master_status"].read()
+            if status == 0xffffffff:
+                raise ConnectionError("the board does not answer (link down)")
+            if bool(status & 0b10) == ready:
+                return
+            if not ready:
+                self.regs["master_rxtx"].read()
+            if time.time() - t > timeout:
+                raise TimeoutError("no answer from the SPI master")
 
     def xfer(self, value, nbytes):
         regs = self.regs
-        while regs["master_status"].read() & 0b10: # Drain RX.
-            regs["master_rxtx"].read()
+        self._wait_rx(False) # Drain RX.
         regs["master_phyconfig"].write((8*nbytes) | (1 << 8) | (1 << 16)) # len, width 1, mask 1.
         regs["master_cs"].write(1)
-        regs["master_rxtx"].write(value)
-        while not (regs["master_status"].read() & 0b10):
-            pass
-        r = regs["master_rxtx"].read()
-        regs["master_cs"].write(0)
-        return r
+        try:
+            regs["master_rxtx"].write(value)
+            self._wait_rx(True)
+            return regs["master_rxtx"].read()
+        finally:
+            regs["master_cs"].write(0)
 
     def jedec_id(self):
         return self.xfer(0x9f << 24, 4) & 0xffffff
@@ -124,7 +137,7 @@ class SPIFlash:
     def erase_block(self, addr):
         self.xfer(0x06, 1)                       # WREN.
         self.xfer((0xd8 << 24) | addr, 4)        # 64 KB block erase.
-        self.wait_ready()
+        self.wait_ready(timeout=20.0) # S25FL256S: 10.4 s at most (4 KB parameter sectors).
 
     def _words(self, words):
         # 32-bit transfers with CS held (master_cs set by the caller), RX drained per word.
@@ -133,8 +146,7 @@ class SPIFlash:
         regs["master_phyconfig"].write(32 | (1 << 8) | (1 << 16))
         for w in words:
             regs["master_rxtx"].write(w)
-            while not (regs["master_status"].read() & 0b10):
-                pass
+            self._wait_rx(True)
             out.append(regs["master_rxtx"].read())
         return out
 
@@ -142,22 +154,28 @@ class SPIFlash:
         """Page program (0x02) of up to 256 bytes (a multiple of 4) with the master CSRs."""
         self.xfer(0x06, 1) # WREN.
         self.regs["master_cs"].write(1)
-        self._words([(0x02 << 24) | addr] +
-            [int.from_bytes(data[i:i + 4], "big") for i in range(0, len(data), 4)])
-        self.regs["master_cs"].write(0)
+        try:
+            self._words([(0x02 << 24) | addr] +
+                [int.from_bytes(data[i:i + 4], "big") for i in range(0, len(data), 4)])
+        finally:
+            self.regs["master_cs"].write(0)
         self.wait_ready()
 
     def read(self, addr, size):
         """Read (0x03) with the master CSRs."""
         self.regs["master_cs"].write(1)
-        self._words([(0x03 << 24) | addr])
-        words = self._words([0]*(size//4))
-        self.regs["master_cs"].write(0)
+        try:
+            self._words([(0x03 << 24) | addr])
+            words = self._words([0]*(size//4))
+        finally:
+            self.regs["master_cs"].write(0)
         return b"".join(w.to_bytes(4, "big") for w in words)
 
-def write_flash(flash, data, offset, verify=True):
+def write_flash(flash, data, offset, verify=True, header_last=False):
     """Erase the 64 KB blocks covering `data`, program it and read it back with the master CSRs.
-    Returns False when the read-back differs."""
+    With `header_last`, the first page (sync word, boot settings) is only programmed once the rest is
+    verified: an interrupted write never looks like an image. Returns False when the read-back
+    differs."""
     blocks = range(offset, offset + len(data), BLOCK_SIZE)
     t = time.time()
     for i, addr in enumerate(blocks):
@@ -165,39 +183,54 @@ def write_flash(flash, data, offset, verify=True):
         print(f"\rErase {i + 1}/{len(blocks)}", end="", flush=True)
     print(f" ({time.time() - t:.0f} s)")
 
-    t = time.time()
-    for pos in range(0, len(data), PAGE_SIZE):
-        page = data[pos:pos + PAGE_SIZE]
-        if page != b"\xff"*len(page): # Erased already.
-            flash.program_page(offset + pos, page)
-        if (pos // PAGE_SIZE) % 256 == 0:
-            print(f"\rProgram {pos*100//len(data)}%", end="", flush=True)
+    def program(start, end):
+        for pos in range(start, end, PAGE_SIZE):
+            page = data[pos:pos + PAGE_SIZE]
+            if page != b"\xff"*len(page): # Erased already.
+                flash.program_page(offset + pos, page)
+            if (pos // PAGE_SIZE) % 256 == 0:
+                print(f"\rProgram {pos*100//len(data)}%", end="", flush=True)
+
+    def read_back(start, end):
+        return b"".join(flash.read(offset + pos, min(BLOCK_SIZE, end - pos))
+            for pos in range(start, end, BLOCK_SIZE))
+
+    t     = time.time()
+    start = PAGE_SIZE if header_last else 0
+    program(start, len(data))
     print(f"\rProgram 100% ({time.time() - t:.0f} s)")
 
-    if verify:
+    if verify or header_last:
         t    = time.time()
-        back = b"".join(flash.read(offset + pos, min(BLOCK_SIZE, len(data) - pos))
-            for pos in range(0, len(data), BLOCK_SIZE))
-        ok = back == data
+        back = read_back(start, len(data))
+        if header_last and back == data[start:]:
+            program(0, start)
+        back = read_back(0, start) + back
+        ok   = back == data
         print(f"Verify {'OK' if ok else 'FAILED'}: CRC32 file 0x{zlib.crc32(data):08x}, "
               f"flash 0x{zlib.crc32(back):08x} ({time.time() - t:.0f} s)")
         if not ok:
             return False
     return True
 
-def reload_pcie(bus, bdf):
+def reload_pcie(bus, bdf, timeout=3.0):
     """Trigger the image's delayed reload, remove the device from the host first (so the link drop
-    is not a surprise to it), then rescan once the new image runs. Returns whether it is back."""
+    is not a surprise to it), then rescan from 3 s on, until the device is back or `timeout` s have
+    passed. Returns whether it is back."""
     bus.regs.reload_reconfig.write(0xac)
     bus.regs.ctrl_scratch.read() # Flush the posted write.
     bus.close()
     with open(f"/sys/bus/pci/devices/{bdf}/remove", "w") as f:
         f.write("1")
+    t = time.time()
     time.sleep(3)
-    with open("/sys/bus/pci/rescan", "w") as f:
-        f.write("1")
-    time.sleep(1)
-    present = os.path.exists(f"/sys/bus/pci/devices/{bdf}")
+    while True:
+        with open("/sys/bus/pci/rescan", "w") as f:
+            f.write("1")
+        time.sleep(1)
+        present = os.path.exists(f"/sys/bus/pci/devices/{bdf}")
+        if present or time.time() - t > timeout:
+            break
     print(f"Rescanned: {bdf} {'present' if present else 'missing'}.")
     return present
 
