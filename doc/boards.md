@@ -234,9 +234,10 @@ has no boot image: do not power cycle, and rerun the command if it fails.
 Tested on a CLE-215+ on the Baseboard Mini, with the two 5GBASE-R ports: first
 installation over PCIe from an image in RAM, 6 reloads, then two damaged operational
 images. With an erased 64 KB block the fallback image was back on PCIe 5 s after the
-reload (CRC error), with a blank header after 6 s (watchdog); the
-operational image was then written again over PCIe from the fallback image. Not
-tested: a cold boot.
+reload (CRC error), with a blank header after 6 s (watchdog); the operational image
+was then written again over PCIe from the fallback image. After a power off of the
+host, the operational image started from the flash and the host found it at boot,
+without a rescan. Not tested: a cold boot with a damaged operational image.
 
 ### Acorn baseboards
 
