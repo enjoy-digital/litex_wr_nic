@@ -2,18 +2,18 @@
 
 | Driver | Directory | Boards |
 | --- | --- | --- |
-| `litex_nic` | `litex_wr_nic/software/litex_nic` | LiteX Acorn Baseboard Mini: `acorn_liteeth_nic.py`, `acorn_wr_nic.py` (**not tested**) |
+| `litex_nic` | `litex_wr_nic/software/litex_nic` | LiteX Acorn Baseboard Mini: `acorn_liteeth_nic.py`, `acorn_wr_nic.py` (**not tested**). Tang Mega 138K Pro: `tang_mega_138k_pro_liteeth_nic.py --with-pcie` |
 | `litepcie`  | `litex_wr_nic/software/kernel` | SPEC-A7 (`spec_a7_wr_nic.py`, `spec_a7_liteeth_nic.py`) and HyVision (`hyvision_pcie_opt01_revf.py`) |
 
 **Not tested:** `litex_nic` has not been tested on hardware with any White Rabbit image yet, nor its PTP
-clock and PCIe PTM, nor the WR console over PCIe. It has only been tested with the LiteEth NIC of the Acorn.
+clock and PCIe PTM, nor the WR console over PCIe. It has only been tested with the LiteEth NICs of the Acorn and the Tang.
 SPEC-A7 and HyVision, which have not been tested with it either, keep `litepcie`.
 
 Tested on Linux 6.8 with two Acorns connected by SFP0 (`acorn_liteeth_nic.py`, 1000BASE-X), also with one of
 them on `litepcie` in the same host. The rates are in [NIC datapath](nic_datapath.md#measured-rates).
 
 A target chooses its driver with `add_pcie_nic(driver=...)`, `litepcie` by default. The PCI IDs are
-different (`10ee:e021` for `litex_nic`, `10ee:7021`.. for `litepcie`), so that neither driver takes the
+different (`10ee:e021` for `litex_nic`, `22c2:e021` on the Tang, `10ee:7021`.. for `litepcie`), so that neither driver takes the
 boards of the other one and both can be installed. Their MAC addresses and interface names differ too: `litexnicN` and
 `liteethN`.
 
@@ -50,8 +50,6 @@ sudo ./init.sh
 One module runs on several boards, with any ports and link speeds: it reads the addresses of the registers
 and the options of the ports in the gateware when it starts. No header has to be generated. It needs Linux 5.10 or
 later.
-
-The driver also has the PCI ID of the boards with a Gowin FPGA, which no target uses yet.
 
 By default the driver supports everything. To build it for some boards or link speeds (Mb/s) only:
 

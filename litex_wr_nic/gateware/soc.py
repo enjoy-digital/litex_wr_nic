@@ -23,11 +23,14 @@ from litex.soc.integration.soc_core import *
 from litescope import LiteScopeAnalyzer
 
 from litepcie.frontend.ptm  import PTMCapabilities, PTMRequester
+from litepcie.phy.s7pciephy import S7PCIEPHY
 
 from litex_wr_nic.gateware.nic import sram
 sys.modules["liteeth.mac.sram"] = sram #  Replace Liteeth SRAM with our custom implementation.
 from litex_wr_nic.gateware.nic.dma import LitePCIe2WishboneDMA
 from litex_wr_nic.gateware.nic.mac import LiteEthPCIeMAC
+from litex_wr_nic.gateware.wb_register import (CSRInterconnectRegister, PipelinedWishbone2CSR,
+    replace_logic)
 
 from litex_wr_nic.gateware.driver_table import (LINK_SPEEDS, NIC_PCI_DEVICE_ID, reserve_driver_table,
     set_driver_table)
@@ -75,7 +78,26 @@ class LiteXWRNICSoC(SoCMini):
         "csr"      : 0x0000_0000,
         "ethmac0"  : 0x0002_0000,
         "ethmac1"  : 0x0004_0000,
+        "ethmac2"  : 0x0006_0000,
     }
+    # Register the CSR accesses in both directions (slow fabrics, 2 more cycles per access): each CSR
+    # bank has its own copy of the bus, and the read data does not go straight to the bus masters.
+    with_csr_register = False
+
+    # Add CSR Bridge -------------------------------------------------------------------------------
+    def add_csr_bridge(self, name="csr", origin=None, with_register=False):
+        SoCMini.add_csr_bridge(self, name=name, origin=origin,
+            with_register=with_register or self.with_csr_register)
+        if self.with_csr_register:
+            bridge = getattr(self, f"{name}_bridge")
+            replace_logic(bridge, PipelinedWishbone2CSR(bridge.wishbone, bridge.csr))
+
+    def _finalize_csr(self):
+        SoCMini._finalize_csr(self)
+        if self.with_csr_register:
+            replace_logic(self.csr_interconnect, CSRInterconnectRegister(
+                masters = list(self.csr.masters.values()),
+                slaves  = self.csr_bankarray.get_buses()))
 
     # Driver Table ---------------------------------------------------------------------------------
     with_driver_table = False
@@ -107,7 +129,7 @@ class LiteXWRNICSoC(SoCMini):
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
     def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
-        driver="litepcie", with_rx_header=False, with_events=False, max_pending_requests=4, msi_type="msi"):
+        driver="litepcie", with_ptm=True, with_rx_header=False, with_events=False, max_pending_requests=4, msi_type="msi"):
         """PCIe NIC: LitePCIe core, one Ethernet MAC and PCIe DMA per PHY.
 
         - ``driver``: Linux driver of the board. ``litepcie`` (software/kernel) is built with the headers of
@@ -123,7 +145,9 @@ class LiteXWRNICSoC(SoCMini):
           constant, see LiteEthMACEvents). Off until the driver enables it.
 
         - ``max_pending_requests``: outstanding PCIe reads, shared by the ports.
-        - ``msi_type``: of LitePCIe, the PHY has to be configured for the same one."""
+        - ``msi_type``: of LitePCIe, the PHY has to be configured for the same one.
+
+        ``with_ptm`` is for both: the PHYs without PTM support (Gowin) disable it."""
         if driver not in ["litepcie", "litex_nic"]:
             raise ValueError(f"Unsupported driver: {driver}")
         if driver == "litepcie" and (with_rx_header or with_events):
@@ -137,7 +161,8 @@ class LiteXWRNICSoC(SoCMini):
             # 2 PHY words or more per request (see LiteEthMACSRAMWriter).
             if pcie_phy.data_width != 64:
                 raise ValueError(f"PCIe PHY data width: {pcie_phy.data_width}-bit not supported (64-bit).")
-            pcie_phy.update_config({"Device_ID": f"{NIC_PCI_DEVICE_ID:04X}"})
+            if isinstance(pcie_phy, S7PCIEPHY): # The Tang's target sets it in its SerDes configuration.
+                pcie_phy.update_config({"Device_ID": f"{NIC_PCI_DEVICE_ID:04X}"})
             reserve_driver_table(self)
             self.with_driver_table = True
 
@@ -159,7 +184,7 @@ class LiteXWRNICSoC(SoCMini):
             with_dma_buffering   = False,
             with_dma_loopback    = False,
             with_dma_table       = False,
-            with_ptm             = True,
+            with_ptm             = with_ptm,
             with_msi             = True,
             msi_type             = msi_type,
             msis                 = pcie_msis,

@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import acorn_flash
 import spi_flash
+import tang_flash
 
 IDCODE = 0x13636093 # XC7A200T, silicon revision 1.
 
@@ -389,6 +390,14 @@ def test_multiboot_images_have_to_fit(tmp_path):
     acorn_liteeth_nic.check_multiboot_sizes(small, small)
     with pytest.raises(SystemExit, match="large.bin is larger"):
         acorn_liteeth_nic.check_multiboot_sizes(small, large)
+
+def test_write_flash_for_the_tang():
+    model, _ = flash_with()
+    model.constants = SimpleNamespace(config_clock_frequency="75000000")
+    for name in ("cs", "phyconfig", "rxtx", "status"):
+        setattr(model.regs, f"spiflash_mmap_master_{name}", getattr(model.regs, f"spiflash_master_{name}"))
+    assert spi_flash.write_flash(tang_flash.get_flash(model), OPERATIONAL, 0)
+    assert at(model, 0, len(OPERATIONAL)) == OPERATIONAL
 
 def test_multi_word_registers_and_constants(tmp_path):
     # CSRs of more than 32 bits: the most significant word first.

@@ -54,7 +54,7 @@ registers are the same with all the options. Constants (`soc.h`), for each port:
 | `ETHMACn_EVENTS`    | 1: with the `sram_events_*` and `sram_reader_command` registers. |
 | `ETHMACn_LINK_SPEED` | Speed of the link in Mb/s (1000, 2500, 5000 or 10000). |
 
-`acorn_liteeth_nic.py` writes the RX header by default;
+`acorn_liteeth_nic.py` and `tang_mega_138k_pro_liteeth_nic.py` write the RX header by default;
 `--no-rx-header` builds an image without it. `litex_nic` works with both.
 
 ### Buffers and registers
