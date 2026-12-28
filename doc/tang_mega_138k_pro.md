@@ -165,7 +165,7 @@ core datapath, MSI) carries LiteEth MACs to the host, through the NIC driver in
 `litex_wr_nic/software/litex_nic`, as on the Acorn. `--eth-ports` lists the
 connectors, one NIC interface each in this order: `sfp0` and/or `sfp1` (see
 below), then `rj45` (RGMII PHY, 25 MHz reference from the FPGA on `ephy_clk`).
-The SFP cages run at 1000BASE-X.
+`--sfp-phy` sets the SFP line standard (`1000basex` by default, or `2500basex`).
 It has no White Rabbit and no PTM (the Gowin IP has none). UARTBone stays on the
 debugger UART for host-less checks; LED 0 shows the PCIe link.
 
@@ -246,6 +246,14 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing is
   tight: try the placement options.
 
+- `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1`) runs both cages at 2500BASE-X
+  (`litex_wr_nic/gateware/gw5_2500basex.py`). The lanes run at 3.125 Gb/s in raw
+  20-bit mode with the 1:2 gearbox (four code-groups per 78.125 MHz clock), with
+  8b/10b in fabric and LiteEth's 32-bit PCS (`basex32.py`, shared with the
+  Acorn); a one-code-group PCS would need 312.5 MHz. The RX words are rotated so ordered sets start at byte 0, as that PCS
+  expects. The SerDes configuration (`gw5_q1_2500_config.py`) comes from Gowin's
+  generator. Timing met with `--place-option 3` (lane clocks 85.8 to 97.6 MHz).
+
 Measured with SFP0 connected to SFP1 (DAC cable), one network namespace per port, `litex_nic`, Linux 6.8, PCIe 8 GT/s
 x4, 16 slots per direction and `--with-events`: TCP 941 Mb/s one way, 898 Mb/s each way at the same time (60 s, no CRC
 error, 9 of 21 million frames dropped because the RX ring was full), UDP without loss at 900 Mb/s, 1 GB identical each
@@ -254,6 +262,10 @@ SFP ports gave the same results with `--eth-ports sfp0,sfp1,rj45` (`--place-opti
 
 The RJ45 port was tested with traffic with an earlier revision only (1000BASE-T to a USB adapter: TCP 704 Mb/s sent, 897 Mb/s
 received). With this one, its PHY had its clock but no link: the cable was probably unplugged.
+
+At 2500BASE-X, same setup: TCP 2.35 Gb/s one way, 1.42 Gb/s each way at the same time (60 s, no CRC error; 0.4 % of the
+frames dropped because the RX ring was full), UDP without loss at 900 Mb/s, 1 GB identical each way. An earlier
+revision was also linked with the Acorn at 2500BASE-X: both links up, no CRC error.
 
 ### PCIe resets
 

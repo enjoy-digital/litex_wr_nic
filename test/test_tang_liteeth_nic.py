@@ -231,6 +231,48 @@ print(json.dumps(dict(
         assert r["mem_map"] == {"ethmac0": 0x2_0000, "ethmac1": 0x4_0000, "ethmac2": 0x6_0000}
 
 
+def test_pcie_nic_on_both_sfp_ports_at_2500basex(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex", with_pcie=True,
+    pcie_serdes_csr={str(csr)!r})
+print(json.dumps(dict(
+    tcl     = soc.platform.toolchain.additional_tcl_commands,
+    phys    = [type(p).__name__ for p in soc.ethphys],
+    dw      = [p.dw for p in soc.ethphys],
+    q1      = soc.pcie_phy.q1_lanes,
+    tx_data = [len(soc.pcie_phy.ip_params[f"i_Customized_PHY_Top_q1_ln{{n}}_tx_data_i"]) for n in (0, 1)],
+)))
+""")
+    assert r["phys"] == ["GW5_2500BASEX"]*2 and r["dw"] == [32, 32]
+    assert r["q1"] == [0, 1] and r["tx_data"] == [80, 80]
+    tcl = r["tcl"]
+    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_2500basex.csr"]
+    content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
+    # Both lanes' PLLs at 3.125 Gb/s (as generated from serdes_2500_toml()), then PCIe Q0.
+    assert "0x90a00c,0x107D0208" in content and "0x90a20c,0x107D0208" in content
+    assert content.index("0x90a20c") < content.index("0x808760,0x0041C010")
+    assert "0x9003a6" not in content
+
+
+@pytest.mark.parametrize("sfp_phy", ["2500basex"])
+def test_multi_gigabit_needs_both_sfp_ports_and_pcie(tmp_path, sfp_phy):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    for eth_ports in ("sfp0", "sfp1", "sfp0,rj45"):
+        with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+            target.BaseSoC(eth_ports=eth_ports, sfp_phy=sfp_phy, with_pcie=True, pcie_serdes_csr=str(csr))
+    with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+        target.BaseSoC(eth_ports="sfp0", sfp_phy=sfp_phy)
+    with pytest.raises(ValueError, match="several Ethernet ports"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy)
+    with pytest.raises(ValueError, match="no SFP port"):
+        target.BaseSoC(eth_ports="rj45", sfp_phy=sfp_phy, with_pcie=True)
+    with pytest.raises(ValueError, match="pcie-serdes-csr"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy, with_pcie=True)
+
+
 _MET = [("Recovery", 0.3, "sys_clk"), ("Removal", 0.2, "sys_clk")]
 
 _SDC = """create_clock -name clk50 -period 20.0 [get_ports {clk50}]
@@ -369,8 +411,8 @@ def test_tighten_clocks():
 
 
 def test_eth_ports_are_checked():
-    with pytest.raises(ValueError, match="2500basex is not supported on the Tang"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex", with_pcie=True)
+    with pytest.raises(ValueError, match="5gbaser is not supported on the Tang"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="5gbaser", with_pcie=True)
     # Several ports need PCIe; the RJ45 port comes last; only the dock's connectors; no repeats.
     with pytest.raises(ValueError, match="several Ethernet ports"):
         target.BaseSoC(eth_ports="sfp0,rj45")

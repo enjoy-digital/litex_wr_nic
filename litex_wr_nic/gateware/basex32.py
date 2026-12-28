@@ -6,7 +6,7 @@
 
 """BASE-X datapath with four code-groups per clock (2500BASE-X at 78.125 MHz).
 
-A 10-bit symbol rate PCS runs at 312.5 MHz for 2500BASE-X, too fast for the Artix-7 fabric.
+A 10-bit symbol rate PCS runs at 312.5 MHz for 2500BASE-X, too fast for the Artix-7 and GW5 fabrics.
 Here the transceiver exchanges four raw 10-bit code-groups per cycle (code-group n in bits
 [10n, 10n + 10), first in time at n = 0), 8b/10b coding is done in fabric, and LiteEth's 32-bit
 PCS (PCS(dw=32)) handles ordered sets and autonegotiation.
