@@ -148,7 +148,7 @@ identification or a calibration database match.
 most (5GBASE-R at best), the GW5 SerDes 12.5 Gb/s, with one PLL per lane (mixed
 rates possible). On the Tang, `5gbaser` and `10gbaser` use the dock's 125 MHz
 reference (MS5351 PLL1). Both work on both cages next to PCIe (Gowin
-1.9.12.02 SP2); `5gbaser` was not linked with the Acorn yet. See the
+1.9.12.02 SP2), and `5gbaser` links with the Acorn. See the
 [Tang guide](tang_mega_138k_pro.md#10gbase-r).
 
 `--with-traffic-tester` (both targets, with the 5GBASE-R and 10GBASE-R PHYs) adds a
@@ -200,7 +200,7 @@ errors; iperf3 TCP about 540 Mbit/s each way (2500BASE-X on the same loop: about
 free RX slot (`ethmacN_sram_writer_errors`): the host path (driver, one PCIe
 Gen2 x1 link carrying both ends) bounds it, not the line rate. 32 RX slots
 (`--eth-rx-slots 32`, the most the NIC supports) only gave TCP 572 Mbit/s.
-No 5GBASE-R link partner other than the Acorn itself has been tested yet.
+Linked with the Tang at 5GBASE-R too: see the [Tang guide](tang_mega_138k_pro.md#10gbase-r).
 These throughputs were measured before the NIC datapath prefetched the frames: see
 [NIC datapath and driver interface](nic_datapath.md) for its simulated rates.
 

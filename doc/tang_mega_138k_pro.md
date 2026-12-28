@@ -309,10 +309,9 @@ running is expected to stop TX on both ports until the FPGA is reloaded:
   back.
 - The driver has no shutdown handler yet: nothing stops the DMAs before a reboot if the interfaces are left up.
 
-No warm reboot was tested on hardware with these images; a power cycle and a reload of the FPGA from its flash
-with a PCI rescan work. Test first a warm reboot with the interfaces down: the NIC enumerates, the
-AER counters stay at 0, both ports carry traffic again. A warm reboot under traffic comes last: expect TX to
-stop, then reload the FPGA.
+Tested on hardware (10GBASE-R, interfaces up without traffic, a driver with a shutdown handler): after a warm
+reboot, the FPGA had kept running, the NIC enumerated, no AER error, pings and TCP worked again. A PERST# under
+traffic was not tested: expect TX to stop, then reload the FPGA.
 
 ### 10GBASE-R
 
@@ -321,7 +320,7 @@ uses LiteEth's `GW5_10G_BASER` on both Q1 lanes next to PCIe
 (`litex_wr_nic/gateware/gw5_10gbaser.py`): 64b/66b PCS and gearboxes in fabric,
 64 bits per clock at 161.13 MHz. `5gbaser` is the same datapath at half the rate
 (80.57 MHz), to link with the Acorn's `5gbaser`. **Status: both work on hardware on both
-cages next to PCIe, with a cable between the cages (see "Tested" below); 5GBASE-R was not linked with the Acorn yet.**
+cages next to PCIe, 5GBASE-R also linked with the Acorn (see "Tested" below).**
 
 ```sh
 python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --sfp-phy 10gbaser \
@@ -332,17 +331,15 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   1.9.12.04 (the one LiteEth documents for its 10GBASE-R PHY). Both give the same
   timing and the same SerDes writes in the bitstream. The target sets `place_option 3`,
   1.9.12.04's default but not 1.9.12.02's.
-- Timing: met with both cages, 16 RX and 16 TX slots and PRBS checkers, sys at 75 MHz. Frequencies
-  reached (worst of both ports for the lane clocks), with Gowin 1.9.12.02 SP2:
+- Timing: met with both cages, 16 RX and 16 TX slots, the NIC events and PRBS checkers, sys at 75 MHz.
+  Frequencies reached (worst of both ports for the lane clocks), with Gowin 1.9.12.02 SP2:
 
   | Build | sys (75 MHz) | pcie (125 MHz) | lane TX | lane RX |
   | --- | --- | --- | --- | --- |
-  | `10gbaser` (161.13 MHz) | 78.1 | 134.0 | 169.4 | 168.4 |
-  | `5gbaser` (80.57 MHz) | 79.6 | 133.7 | 144.6 | 131.7 |
+  | `10gbaser --with-events --place-option 2` (161.13 MHz) | 78.3 | 133.8 | 172.9 | 167.6 |
+  | `5gbaser --with-events` (80.57 MHz) | 79.5 | 136.3 | 150.7 | 149.7 |
 
-  These are the images tested on hardware (see "Tested" below), built without the NIC events
-  (`--with-events`) and before their gateware was merged with this one: the netlist changed a little since, and
-  was not built yet.
+  The `10gbaser` image with the events was not tested on hardware (the one without them was).
 - Gowin's place and route stops as soon as the constraints are met, so `--timing-margin`
   constrains the clocks a few % faster than they run (default: 4 for `10gbaser`, 6 for
   `5gbaser`). `--build` prints the frequency reached by each clock and fails when one is
@@ -378,7 +375,8 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   lanes enabled, with the CDR VCO bias of Gowin's 10G IP (LiteEth found that the
   generated one does not lock) and without its one new write to Q0 (the PCIe
   quad). PCIe so gets the same register writes as in the 1000BASE-X and
-  2500BASE-X images; tests check it. The 5GBASE-R CDR bias is the generator's.
+  2500BASE-X images; tests check it. At 5GBASE-R, the CDR bias is the generator's, the signal detect
+  threshold the one of the 10G IP (see "SFP1's receiver at 5GBASE-R" below).
 - The MAC's 64-bit preamble/CRC/padding stages run in sys, only the packet FIFOs
   and CDCs at 161.13 MHz. At 75 MHz, sys carries 4.8 Gb/s per direction and port,
   so a port cannot sustain more (a full 5GBASE-R line needs 80 MHz). TX frames are stored whole before they leave at
@@ -409,13 +407,31 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
 
   On both: 2 GB of random data identical each way with the NIC checksums off, 40 up/down per interface with
   UDP traffic both ways (traffic back in 0.9 s at most), 20 driver reloads out of 20 under traffic, no PCIe error. The
-  limit is the path to the host, not the links. Not tested: another 10G or 5G peer, unplugging the cable, a warm
-  board, `--with-events`.
+  limit is the path to the host, not the links. Not tested: another 10G peer, a warm board, `--with-events` at
+  10GBASE-R.
+- Tested with the Acorn (`acorn_liteeth_nic.py --sfp-phy 5gbaser`, PCIe Gen2 x1) at 5GBASE-R, Tang SFP0 to Acorn SFP0 with
+  a DAC, both boards in the same host, Tang image built with `--with-events`, unless noted:
+  - TCP 3.16 Gb/s from the Tang and 3.31 Gb/s to it, no retransmit; both ways at once for 240 s, 2.65 and 3.06 Gb/s.
+  - UDP (1400 bytes) at 3 Gb/s: no loss in either direction. 2 GB of random data identical each way.
+  - Both links at once (Tang SFP0 and SFP1), TCP both ways for 60 s: 2.7 Gb/s from the Tang and 3.1 Gb/s to it in total,
+    shared evenly, no CRC error, no loss of a link. The limit is the Acorn's PCIe Gen2 x1.
+  - No CRC error on either side. 40 up/down per side with traffic, and 10 driver reloads of each board under traffic: the
+    link and the traffic came back each time.
+  - With TCP both ways, the Acorn drops about 10 % of the frames it receives (`ethmac0_rx_datapath_drops`), nearly all ACKs (TCP hardly retransmits):
+    LiteEth's receive packet FIFO holds 4 frames, whatever their size, and small frames behind a full-size one overflow it.
 - SFP1's receiver at 10GBASE-R: with the generator's automatic equaliser (CTLE), SFP1 had 6 to 11 frames with a
   CRC error per million, SFP0 none. `gw5_q1_10g_config.py` sets it by hand, to boost 9 and attenuation 7: with
   PRBS31 from SFP0 over a DAC, no error in 50 s against about 3 counts per second in automatic mode; boosts 8 to 10
   worked. Found on one board with one cable: check `ethmacN_rx_datapath_crc_errors` on another one. 5GBASE-R keeps the
   automatic mode.
+- SFP1's receiver at 5GBASE-R: with the generator's signal detect threshold (6), SFP1 lost its block lock for about
+  10 us, 8 to 21 times per 90 s (3 to 5 full-size frames each time, no bad CRC), with or without traffic; SFP0 did not. PRBS31
+  showed no error: most likely, the long runs of equal bits of real traffic (31 at most in PRBS31) were
+  taken for a lost signal. Measured with 45 s per value: no loss with 0 to 5, 7 or 8 losses with 6, no usable link with 7.
+  `gw5_q1_10g_config.py` sets 3 on both lanes, as Gowin's 10G IP. With it, both ports linked with the Acorn at the line
+  rate both ways at once: 5.5 billion frames of 64 to 1518 bytes in 30 min, none lost or damaged, no loss of
+  the link; same (25 s each) after 8 reloads of the FPGA. A lost signal is still detected, and the link is back
+  about 1 ms after the signal. Found on one board.
 - Gowin's generator also writes the RX couple mode of lane 1 (`cfg_rx_couple_mode`) in lane 2's register
   (`0x9084dc`), so lane 1's (`0x9083dc`) kept its reset value. `gw5_q1_10g_config.py` writes it too; it did not
   change the error rate.
@@ -424,7 +440,8 @@ python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,s
   Q1 quad can be reached (the top digit of the address is fixed). See "Tuning an SFP receiver".
 - `--with-prbs` adds LiteEth's PRBS31 generator and checker to the PHYs: enable
   `tx_prbs31_enable`/`rx_prbs31_enable` in `ethphyN_control`, read `ethphyN_rx_prbs_errors`
-  (3 counts per isolated bit error).
+  (3 counts per isolated bit error). There is no link during the pattern: the reset after 2 s without a link is held
+  off while `rx_prbs31_enable` is set.
 - Media: SFP+ DAC cables or 10G SFP+ modules (5GBASE-R: DAC cables or CDR-less
   modules).
 - The CSR map differs from the other images: regenerate the driver's headers.
@@ -449,7 +466,7 @@ documentation. Lane 0's are 0x100 lower for `0x9083xx` and 0x200 lower for `0x90
 | `0x9083d0` | CTLE boost, manual | `0x000BBBB1`, B from 0 to 15 (generator: 9) |
 | `0x9083d4` | CTLE attenuation, manual | `0x000AAAA1`, A from 0 to 15 (generator: 7) |
 | `0x9005a7`, `0x9005a2` | CTLE mode | manual: `0x60000000` then `0x00010000`; automatic: both 0 |
-| `0x90045c` | signal detect threshold [7:5], CDR VCO bias [4:1] | `0x7D`: 3 and 14 (10G); `0xD1`: 6 and 8 (5G) |
+| `0x90045c` | signal detect threshold [7:5], CDR VCO bias [4:1] | `0x7D`: 3 and 14 (10G); `0x71`: 3 and 8 (5G; generator: `0xD1`, 6 and 8) |
 | `0x90053e` | CDR restart | `0x00010000` then 0, after a change |
 
 The far end's transmitter counts too: over a SFP0-SFP1 cable, `0x908234` (level) and `0x908238`
