@@ -187,9 +187,10 @@ class Image:
                 [CSRStatus(40, name="other")] + [CSRStorage(32*16 if name.endswith(("host_addrs", "_length")) else 1,
                 name=name) for name in names])
             self.constants.update({f"ETHMAC{n}_SLOT_SIZE": 2048, f"ETHMAC{n}_RX_SLOTS": 16, f"ETHMAC{n}_TX_SLOTS": 8,
-                f"ETHMAC{n}_RX_INTERRUPT": 2*n, f"ETHMAC{n}_TX_INTERRUPT": 2*n + 1, f"ETHMAC{n}_LINK_SPEED": speed})
+                f"ETHMAC{n}_RX_INTERRUPT": 2*n, f"ETHMAC{n}_TX_INTERRUPT": 2*n + 1, f"ETHMAC{n}_LINK_SPEED": speed,
+                f"ETHMAC{n}_RX_RING": 1})
             if events:
-                self.constants.update({f"ETHMAC{n}_RX_RING": 1, f"ETHMAC{n}_RX_HEADER": 16, f"ETHMAC{n}_EVENTS": 1})
+                self.constants.update({f"ETHMAC{n}_RX_HEADER": 16, f"ETHMAC{n}_EVENTS": 1})
 
     def words(self, **changes):
         entries = [(id, changes.pop(str(id), value)) for id, value in get_driver_entries(self.csr_regions, self.constants)]
@@ -285,7 +286,7 @@ def test_each_driver_has_its_own_boards():
 ], ids=str)
 def test_driver_options(tmp_path, options, boards, speeds):
     source    = read_kernel("main.c")
-    lists     = source[source.index("#ifdef LITEX_NIC_BOARDS"):source.index("#define LITEETH_DMA_ALIGN")]
+    lists     = source[source.index("#ifdef LITEX_NIC_BOARDS"):source.index("#define LITEETH_RX_LIGHT")]
     functions = source[source.index("/* Function to tell if this driver was built for a board"):
         source.index("/* Function to read and check the identifier")]
     checks    = "".join(f'\tif (litex_nic_board_enabled(&(struct litex_nic_board){{"{name}"}}) != {on}) return 1;\n'
@@ -343,6 +344,8 @@ FIRMWARE = dict(white_rabbit_cpu_firmware="unused.bram")
 @needs_gcc
 @pytest.mark.parametrize("target, kwargs, macs", [
     ("acorn_liteeth_nic", dict(),   2),
+    ("acorn_liteeth_nic", dict(with_events=False),    2),
+    ("acorn_liteeth_nic", dict(with_rx_header=False), 2),
     ("acorn_wr_nic",      FIRMWARE, 1),
 ], ids=str)
 def test_targets(parse, target, kwargs, macs):
@@ -378,3 +381,5 @@ def test_unknown_driver():
     soc = LiteXWRNICSoC(sqrl_acorn.Platform(variant="cle-215+"), 100e6, ident="NIC", ident_version=True)
     with pytest.raises(ValueError, match="driver"):
         soc.add_pcie_nic(driver="other")
+    with pytest.raises(ValueError, match="litex_nic"):
+        soc.add_pcie_nic(with_events=True)

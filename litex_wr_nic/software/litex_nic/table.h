@@ -78,7 +78,7 @@ struct ethmac_csr_addresses {
 };
 
 /* Parameters of an Ethernet MAC. Options of the gateware, 0 without them:
- * - rx_ring:   the RX slots are used in ring order and are only reported once written.
+ * - rx_ring:   the RX slots are used in ring order and are only reported once written (required).
  * - rx_header: bytes before the frame in the host buffer (length in the first 16 bits).
  * - events:    interrupts on request, TX status in the host memory (with rx_ring and rx_header).
  */
@@ -223,8 +223,8 @@ static bool liteeth_params_valid(const struct liteeth_params *mac)
 		mac->rx_slots >= 1 && mac->rx_slots <= LITEETH_MAX_SLOTS &&
 		mac->tx_slots >= 1 && mac->tx_slots <= LITEETH_MAX_SLOTS &&
 		mac->rx_interrupt < 32 && mac->tx_interrupt < 32 &&
-		(mac->rx_header == 0 || mac->rx_header == 16) &&
-		(!mac->events || (mac->rx_ring && mac->rx_header));
+		mac->rx_ring && (mac->rx_header == 0 || mac->rx_header == 16) &&
+		(!mac->events || mac->rx_header);
 }
 
 /* Function to read the table in the words of the identifier memory. Returns NULL, or why the board can't

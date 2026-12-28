@@ -9,9 +9,8 @@
 clock and PCIe PTM, nor the WR console over PCIe. It has only been tested with the LiteEth NIC of the Acorn.
 SPEC-A7 and HyVision, which have not been tested with it either, keep `litepcie`.
 
-Tested on Linux 6.8 with two Acorns connected by SFP0 (`acorn_liteeth_nic.py`, 1000BASE-X): TCP at 725 Mb/s
-one way and 580 Mb/s each way at the same time. With one of the Acorns on `litepcie` in the same host: 600 to
-660 Mb/s one way, and 2 Mb/s in one direction with traffic both ways.
+Tested on Linux 6.8 with two Acorns connected by SFP0 (`acorn_liteeth_nic.py`, 1000BASE-X), also with one of
+them on `litepcie` in the same host. The rates are in [NIC datapath](nic_datapath.md#measured-rates).
 
 A target chooses its driver with `add_pcie_nic(driver=...)`, `litepcie` by default. The PCI IDs are
 different (`10ee:e021` for `litex_nic`, `10ee:7021`.. for `litepcie`), so that neither driver takes the
@@ -38,6 +37,7 @@ Known limits of `litepcie`, which `litex_nic` does not have:
 - A frame received at the end of a poll can wait for the interrupt of the next one.
 - Several register reads per interrupt and per frame limit the throughput.
 - The interfaces and the DMAs are not stopped before a reboot.
+- The gateware of its boards (`nic/sram.py`) reports an RX slot before its DMA is done.
 
 ## litex_nic
 
@@ -51,8 +51,7 @@ One module runs on several boards, with any ports and link speeds: it reads the 
 and the options of the ports in the gateware when it starts. No header has to be generated. It needs Linux 5.10 or
 later.
 
-The driver also has the code for options that no image has yet: slots used in ring order, frame length
-written with the frame, interrupts on request (events), and boards with a Gowin FPGA.
+The driver also has the PCI ID of the boards with a Gowin FPGA, which no target uses yet.
 
 By default the driver supports everything. To build it for some boards or link speeds (Mb/s) only:
 

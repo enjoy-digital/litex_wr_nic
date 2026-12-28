@@ -31,7 +31,6 @@
 #include <linux/rtnetlink.h>
 #include <linux/ethtool.h>
 #include <linux/dma-mapping.h>
-#include <linux/random.h>
 #include <linux/bitops.h>
 #include <linux/platform_device.h>
 #include <linux/version.h>
@@ -92,9 +91,7 @@ static const char * const litex_nic_boards[] = { LITEX_NIC_BOARDS };
 static const uint32_t litex_nic_speeds[] = { LITEX_NIC_SPEEDS };
 #endif
 
-#define LITEETH_DMA_ALIGN  512 /* The gateware rounds the DMA lengths up to 512 bytes */
 #define LITEETH_RX_LIGHT   1   /* More RX frames waiting than this: poll with the MSIs masked */
-#define LITEETH_RX_WAIT_US 50  /* Max time for a started RX DMA to land in the host memory */
 #define LITEETH_RX_USECS   10  /* Events: default delay of the RX interrupts (ethtool -C rx-usecs) */
 #define LITEETH_RX_IDLE    64  /* Events: polls without a frame before the pending slots are checked */
 
@@ -125,16 +122,14 @@ struct liteeth_device {
 	/* Rx (NAPI poll only) */
 	uint32_t num_rx_slots;                /* Number of reception slots */
 	uint32_t rx_batch;                    /* Slots handled between two reads of the pending slots */
-	uint32_t rx_ring;                     /* The gateware uses the slots in ring order */
 	uint32_t rx_header;                   /* Bytes before the frame in the buffers */
 	uint32_t rx_free;                     /* Slots owned by the gateware, not reported pending yet */
 	uint32_t rx_done;                     /* Slots handled, not given back to the gateware yet */
-	uint32_t rx_next;                     /* Next slot of the ring (0 without rx_ring) */
+	uint32_t rx_next;                     /* Next slot of the ring */
 	uint32_t rx_first;                    /* First entry of rx_queue */
 	uint32_t rx_count;                    /* Entries in rx_queue */
 	uint8_t  rx_queue[LITEETH_MAX_SLOTS]; /* Slots to handle, in arrival order */
 	bool     rx_busy;                     /* Several frames were waiting: MSIs stay masked */
-	uint64_t rx_poison;                   /* Value of the bytes not yet written by the DMA */
 	struct liteeth_buffer rx_buffer[LITEETH_MAX_SLOTS];
 
 	/* Events (see liteeth_events_poll) */
@@ -360,44 +355,6 @@ static int liteeth_read(struct liteeth_device *liteeth_priv, uint32_t addr, uint
 
 /* Rx --------------------------------------------------------------------------------------------- */
 
-/* Function to fill the start of a RX buffer with the poison (see liteeth_rx_wait) */
-static void liteeth_rx_poison(struct liteeth_device *liteeth_priv, uint32_t slot, uint32_t length)
-{
-	struct liteeth_buffer *buffer = &liteeth_priv->rx_buffer[slot];
-
-	memset64(buffer->data, liteeth_priv->rx_poison, length / sizeof(uint64_t));
-	dma_sync_single_for_device(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, length, DMA_BIDIRECTIONAL);
-}
-
-/* Function to get the number of bytes written by the DMA of a frame: rounded up by the gateware */
-static uint32_t liteeth_rx_dma_length(struct liteeth_device *liteeth_priv, uint32_t length)
-{
-	return min((length / LITEETH_DMA_ALIGN + 1) * LITEETH_DMA_ALIGN, liteeth_priv->slot_size);
-}
-
-/* Function to wait for the end of the DMA of a slot. Depending on the image, a slot is reported pending
- * when its DMA starts or when it ends: in the first case, the last slot reported can still be in transfer.
- * The poison (random, never seen on the wire) is replaced in order: the DMA is over when the last word it
- * writes has changed. This word can be after the frame, but the slot can't be filled with the poison again
- * before.
- */
-static bool liteeth_rx_wait(struct liteeth_device *liteeth_priv, uint32_t slot, uint32_t used)
-{
-	struct liteeth_buffer *buffer = &liteeth_priv->rx_buffer[slot];
-	uint64_t *last = (uint64_t *)(buffer->data + used) - 1;
-	int i;
-
-	for (i = 0; i < LITEETH_RX_WAIT_US; i++) {
-		dma_sync_single_for_cpu(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
-		if (READ_ONCE(*last) != liteeth_priv->rx_poison) {
-			dma_rmb();
-			return true;
-		}
-		udelay(1);
-	}
-	return false;
-}
-
 /* Function to get the length of the frame of a RX slot: from the header written with the frame, else
  * from the gateware (one read per frame)
  */
@@ -414,7 +371,7 @@ static int liteeth_rx_length(struct liteeth_device *liteeth_priv, uint32_t slot,
 	return liteeth_read(liteeth_priv, liteeth_priv->csrs->sram_writer_pending_length_addr + (slot << 2), length);
 }
 
-/* Function to add slots to the RX queue, lowest first */
+/* Function to add slots to the RX queue, lowest first. The gateware uses them in ring order. */
 static void liteeth_rx_push(struct liteeth_device *liteeth_priv, uint32_t slots)
 {
 	while (slots) {
@@ -422,29 +379,18 @@ static void liteeth_rx_push(struct liteeth_device *liteeth_priv, uint32_t slots)
 
 		slots &= slots - 1;
 		liteeth_priv->rx_queue[(liteeth_priv->rx_first + liteeth_priv->rx_count++) % LITEETH_MAX_SLOTS] = slot;
-		if (liteeth_priv->rx_ring)
-			liteeth_priv->rx_next = (slot + 1 == liteeth_priv->num_rx_slots) ? 0 : slot + 1;
+		liteeth_priv->rx_next = (slot + 1 == liteeth_priv->num_rx_slots) ? 0 : slot + 1;
 	}
 }
 
-/* Function to give the handled slots back to the gateware.
- *
- * Without rx_ring, the gateware puts each frame in its lowest free slot. Only the slots above all the
- * free ones are given back, or all of them once no slot is free: the slots are then always filled in
- * increasing order between two reads of the pending slots, which is the arrival order. Giving a lower
- * slot back would lose it: the frame in transfer at this time, not always reported yet, is older than the
- * one put in this slot. The images that don't latch the slot of a transfer could also report this lower
- * slot in place of the one written.
- */
+/* Function to give the handled slots back to the gateware */
 static void liteeth_rx_release(struct liteeth_device *liteeth_priv)
 {
 	uint32_t slots = liteeth_priv->rx_done;
 
-	if (!liteeth_priv->rx_ring && liteeth_priv->rx_free)
-		slots &= ~GENMASK(__fls(liteeth_priv->rx_free), 0);
 	if (!slots)
 		return;
-	liteeth_priv->rx_done &= ~slots;
+	liteeth_priv->rx_done  = 0;
 	liteeth_priv->rx_free |=  slots;
 	litex_nic_writel(liteeth_priv->litex_nic_dev, liteeth_priv->csrs->sram_writer_pending_clear_addr, slots);
 }
@@ -496,30 +442,19 @@ static int liteeth_rx_frame(struct liteeth_device *liteeth_priv)
 		return -ENODEV;
 
 	/* Bytes of the buffer written by the DMA */
-	used = min(length, liteeth_priv->slot_size - liteeth_priv->rx_header - 1);
-	if (liteeth_priv->rx_ring)
-		used += liteeth_priv->rx_header;
-	else
-		used = liteeth_rx_dma_length(liteeth_priv, used);
+	used = min(length, liteeth_priv->slot_size - liteeth_priv->rx_header - 1) + liteeth_priv->rx_header;
 
-	/* With rx_ring, the read of the pending slots pushed the frame to the memory */
-	if (unlikely(!liteeth_priv->rx_ring && !liteeth_rx_wait(liteeth_priv, slot, used))) {
-		netdev->stats.rx_fifo_errors++;
-		netdev->stats.rx_errors++;
-	} else if (unlikely(length < ETH_HLEN || length >= liteeth_priv->slot_size - liteeth_priv->rx_header)) {
+	/* The read of the pending slots pushed the frame to the memory */
+	if (unlikely(length < ETH_HLEN || length >= liteeth_priv->slot_size - liteeth_priv->rx_header)) {
 		netdev->stats.rx_length_errors++;
 		netdev->stats.rx_errors++;
 	} else {
-		if (liteeth_priv->rx_ring)
-			dma_sync_single_for_cpu(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
+		dma_sync_single_for_cpu(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
 		liteeth_rx_skb(liteeth_priv, buffer->data + liteeth_priv->rx_header, length);
 	}
 
 	/* The slot is given back to the gateware by liteeth_rx_release */
-	if (liteeth_priv->rx_ring)
-		dma_sync_single_for_device(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
-	else
-		liteeth_rx_poison(liteeth_priv, slot, used);
+	dma_sync_single_for_device(&liteeth_priv->litex_nic_dev->dev->dev, buffer->dma, used, DMA_BIDIRECTIONAL);
 	liteeth_priv->rx_first  = (liteeth_priv->rx_first + 1) % LITEETH_MAX_SLOTS;
 	liteeth_priv->rx_count -= 1;
 	liteeth_priv->rx_done  |= BIT(slot);
@@ -1039,10 +974,7 @@ static int liteeth_open(struct net_device *netdev)
 	int i;
 
 	/* Give the buffers to the gateware */
-	get_random_bytes(&liteeth_priv->rx_poison, sizeof(liteeth_priv->rx_poison));
 	for (i = 0; i < liteeth_priv->num_rx_slots; i++) {
-		if (!liteeth_priv->rx_ring)
-			liteeth_rx_poison(liteeth_priv, i, liteeth_priv->slot_size);
 		litex_nic_writel(litex_nic_dev,
 			liteeth_priv->csrs->sram_writer_pcie_host_addrs_addr + (i << 2),
 			lower_32_bits(liteeth_priv->rx_buffer[i].dma));
@@ -1307,7 +1239,6 @@ static int liteeth_init(struct litex_nic_device *litex_nic_dev, int index)
 	/* RX slots: handled by quarters (by 2 at least). TX slots: wake the queue with a quarter of them
 	 * free. */
 	liteeth_priv->rx_batch  = max(params->rx_slots / 4, 2u);
-	liteeth_priv->rx_ring   = params->rx_ring;
 	liteeth_priv->rx_header = params->rx_header;
 	liteeth_priv->tx_wake   = max(params->tx_slots / 4, 1u);
 
