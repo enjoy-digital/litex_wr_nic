@@ -28,6 +28,8 @@ from litex_wr_nic.gateware.nic import sram
 sys.modules["liteeth.mac.sram"] = sram #  Replace Liteeth SRAM with our custom implementation.
 from litex_wr_nic.gateware.nic.dma import LitePCIe2WishboneDMA
 
+from litex_wr_nic.gateware.driver_table import (LINK_SPEEDS, NIC_PCI_DEVICE_ID, reserve_driver_table,
+    set_driver_table)
 from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 
 # LiteX WR NIC SoC ---------------------------------------------------------------------------------
@@ -35,7 +37,7 @@ from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 class LiteXWRNICSoC(SoCMini):
     csr_map = {
         # Common (0-7).
-        "identifier_mem"          : 1,
+        "identifier_mem"          : 1, # The litex_nic driver reads its table there (see driver_table.py).
         "ctrl"                    : 2,
         "leds"                    : 3,
         "clk_measurement"         : 4,
@@ -74,6 +76,16 @@ class LiteXWRNICSoC(SoCMini):
         "ethmac1"  : 0x0004_0000,
     }
 
+    # Driver Table ---------------------------------------------------------------------------------
+    with_driver_table = False
+
+    def finalize(self):
+        if self.finalized:
+            return
+        SoCMini.finalize(self)
+        if self.with_driver_table:
+            set_driver_table(self)
+
     # Add White Rabbit Core ------------------------------------------------------------------------
     def add_wr_core(self, *args, **kwargs):
         return add_white_rabbit(self, *args, **kwargs)
@@ -93,7 +105,20 @@ class LiteXWRNICSoC(SoCMini):
 
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
-    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True):
+    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
+        driver="litepcie"):
+        """PCIe NIC: LitePCIe core, one Ethernet MAC and PCIe DMA per PHY.
+
+        - ``driver``: Linux driver of the board. ``litepcie`` (software/kernel) is built with the headers of
+          the image; ``litex_nic`` (software/litex_nic) runs on all the boards made for it: it has its own
+          PCI ID and reads the registers in the image (see driver_table.py)."""
+        if driver not in ["litepcie", "litex_nic"]:
+            raise ValueError(f"Unsupported driver: {driver}")
+        if driver == "litex_nic":
+            pcie_phy.update_config({"Device_ID": f"{NIC_PCI_DEVICE_ID:04X}"})
+            reserve_driver_table(self)
+            self.with_driver_table = True
+
         # PCIe MSIs.
         # ----------
         pcie_msis = {}
@@ -137,6 +162,8 @@ class LiteXWRNICSoC(SoCMini):
                 nrxslots   = eth_nrxslots,
                 with_timing_constraints = with_timing_constraints,
             )
+            if driver == "litex_nic":
+                self.add_constant(f"{ethmac_name}_LINK_SPEED", LINK_SPEEDS[getattr(eth_phy, "linerate", 1.25e9)])
             ethmac = self.get_module(ethmac_name)
             del self.bus.slaves[f"{ethmac_name}_tx"] # Remove from SoC bus since directly connected to PCIe.
             del self.bus.slaves[f"{ethmac_name}_rx"] # Remove from SoC bus since directly connected to PCIe.

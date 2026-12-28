@@ -27,13 +27,10 @@ from litex.soc.integration.builder  import *
 from litex.soc.cores.clock import *
 from litex.soc.cores.led   import LedChaser
 
-from litepcie.software      import generate_litepcie_software_headers
 from litepcie.phy.s7pciephy import S7PCIEPHY
 
 from liteeth.phy.a7_gtp       import QPLLSettings, QPLL
 from liteeth.phy.a7_1000basex import A7_1000BASEX
-
-from litepcie.software import generate_litepcie_software
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
@@ -149,7 +146,7 @@ class BaseSoC(LiteXWRNICSoC):
 
         # PCIe NIC ---------------------------------------------------------------------------------
 
-        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1])
+        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1], driver="litex_nic")
 
         # Leds -------------------------------------------------------------------------------------
 
@@ -181,8 +178,6 @@ def main():
     parser.add_argument("--flash", action="store_true", help="Flash bitstream.")
 
     parser.add_argument("--output-dir", default=None, help="Build directory.")
-    parser.add_argument("--skip-software-headers", action="store_true",
-        help="Do not overwrite the checked-in PCIe software headers.")
     args = parser.parse_args()
 
     # Build SoC.
@@ -192,11 +187,6 @@ def main():
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))
     builder.build(run=args.build)
-
-    # Generate PCIe C Headers.
-    # ------------------------
-    if not args.skip_software_headers:
-        generate_litepcie_software_headers(soc, "litex_wr_nic/software/kernel")
 
     # Load FPGA.
     # ----------

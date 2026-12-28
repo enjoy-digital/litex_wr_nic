@@ -71,7 +71,7 @@ profile to check the full NIC build. See [PLL capture](wr_loop_response.md).
 For normal firmware with persistent storage, build through the board target:
 
 ```sh
-python3 acorn_wr_nic.py --build --skip-software-headers --output-dir build/acorn
+python3 acorn_wr_nic.py --build --output-dir build/acorn
 python3 spec_a7_wr_nic.py --build --skip-software-headers --output-dir build/spec
 python3 hyvision_pcie_opt01_revf.py --build --skip-software-headers --output-dir build/hyvision
 ```
@@ -130,7 +130,7 @@ identification or a calibration database match.
 These designs do not include WR firmware or the WR console:
 
 ```sh
-python3 acorn_liteeth_nic.py --build --skip-software-headers --output-dir build/acorn-liteeth
+python3 acorn_liteeth_nic.py --build --output-dir build/acorn-liteeth
 python3 tang_mega_138k_pro_liteeth_nic.py --build --output-dir build/tang-liteeth
 python3 spec_a7_liteeth_nic.py --build --skip-software-headers --output-dir build/spec-liteeth
 python3 spec_a7_bringup.py --build --output-dir build/spec-bringup
@@ -140,6 +140,8 @@ python3 spec_a7_bringup.py --build --with-hyperram --with-etherbone --output-dir
 The Tang link check reports PHY, PCS and link-partner status and the SerDes
 clock frequencies over UARTBone; see the
 [Tang guide](tang_mega_138k_pro.md#pll-a-or-pll-b).
+The Acorn images use the `litex_nic` driver, not tested with White Rabbit yet, the other ones
+`litepcie`: see [Linux drivers of the PCIe NIC](nic_driver.md).
 Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
 `eth_link_status` (bits 0/1 for SFP0/SFP1) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard

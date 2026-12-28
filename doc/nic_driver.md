@@ -1,0 +1,96 @@
+# Linux drivers of the PCIe NIC
+
+| Driver | Directory | Boards |
+| --- | --- | --- |
+| `litex_nic` | `litex_wr_nic/software/litex_nic` | LiteX Acorn Baseboard Mini: `acorn_liteeth_nic.py`, `acorn_wr_nic.py` (**not tested**) |
+| `litepcie`  | `litex_wr_nic/software/kernel` | SPEC-A7 (`spec_a7_wr_nic.py`, `spec_a7_liteeth_nic.py`) and HyVision (`hyvision_pcie_opt01_revf.py`) |
+
+**Not tested:** `litex_nic` has not been tested on hardware with any White Rabbit image yet, nor its PTP
+clock and PCIe PTM, nor the WR console over PCIe. It has only been tested with the LiteEth NIC of the Acorn.
+SPEC-A7 and HyVision, which have not been tested with it either, keep `litepcie`.
+
+Tested on Linux 6.8 with two Acorns connected by SFP0 (`acorn_liteeth_nic.py`, 1000BASE-X): TCP at 725 Mb/s
+one way and 580 Mb/s each way at the same time. With one of the Acorns on `litepcie` in the same host: 600 to
+660 Mb/s one way, and 2 Mb/s in one direction with traffic both ways.
+
+A target chooses its driver with `add_pcie_nic(driver=...)`, `litepcie` by default. The PCI IDs are
+different (`10ee:e021` for `litex_nic`, `10ee:7021`.. for `litepcie`), so that neither driver takes the
+boards of the other one and both can be installed. Their MAC addresses and interface names differ too: `litexnicN` and
+`liteethN`.
+
+## litepcie
+
+`litepcie` is built with the headers of one image (`csr.h`, `soc.h`, `mem.h`). The checked-in ones are for
+the SPEC-A7 White Rabbit image; the build of a SPEC-A7 or HyVision target replaces them, unless
+`--skip-software-headers` is used.
+
+An Acorn image older than `litex_nic` also needs this driver, with the headers of its commit. The other way
+is to write a new image and to use `litex_nic`.
+
+Known limits of `litepcie`, which `litex_nic` does not have:
+
+- One board per host: the interface names and the MAC addresses are fixed, so the driver does not start on a
+  second board.
+- It takes any board with one of its PCI IDs, whatever its image, and resets it without checking the
+  identifier. With the headers of another image, the interfaces come up and lose all the frames.
+- PCIe errors are not handled: after a fatal one the registers read all ones, and the host can freeze.
+- With traffic both ways, the TX queue can stay stopped until the watchdog, 60 s later.
+- A frame received at the end of a poll can wait for the interrupt of the next one.
+- Several register reads per interrupt and per frame limit the throughput.
+- The interfaces and the DMAs are not stopped before a reboot.
+
+## litex_nic
+
+```sh
+cd litex_wr_nic/software/litex_nic
+make clean all
+sudo ./init.sh
+```
+
+One module runs on several boards, with any ports and link speeds: it reads the addresses of the registers
+and the options of the ports in the gateware when it starts. No header has to be generated. It needs Linux 5.10 or
+later.
+
+The driver also has the code for options that no image has yet: slots used in ring order, frame length
+written with the frame, interrupts on request (events), and boards with a Gowin FPGA.
+
+By default the driver supports everything. To build it for some boards or link speeds (Mb/s) only:
+
+```sh
+make BOARDS="sqrl_acorn" SPEEDS="1000"
+```
+
+The names are the ones in the kernel log (`Board sqrl_acorn, 2 Ethernet ports`), and `modinfo` shows what
+a restricted driver was built for. The ports at another speed get no network interface, and a board
+without any port left is not used.
+
+The default MAC addresses are `10:e2:d5:01:<board>:<port>`, with the boards of a host numbered in the order
+they start. Boards in different hosts so have the same ones: on a common network, set another address on
+all but one of the hosts, e.g. `ip link set dev litexnic0 address 02:00:00:00:00:01`.
+
+After an image change, `./rescan.py` (in `litex_wr_nic/software`) removes the boards of both drivers from the
+PCIe bus, finds them again and loads the driver (`--driver litepcie` for the other one).
+
+**Known problem on the Acorn:** the driver resets the SoC when it starts. LiteX's
+`ClockDomainCrossing(with_common_rst=True)`, used by LitePCIe's PHY, can then send old words again: with earlier
+images, about 1 driver reload in 6 under traffic ended with a fatal malformed TLP, after which the driver stops
+the interfaces. The LiteX fix is not upstream yet (60 reloads out of 60 worked with it). Without it, stop the
+traffic before a driver reload. To recover, run `./rescan.py`: it unloads the driver, removes the board from the
+bus and finds it again.
+
+### Driver table
+
+The build writes a table in the identifier memory (CSR address `0x800`), after the identifier and its
+final 0. It is made of 32-bit words:
+
+| Word | Value |
+| --- | --- |
+| Magic   | `0x4c4e4943` |
+| Version | Version (bits 31-16), number of entries (bits 15-0). |
+| Entries | Id (bits 31-24), value (bits 23-0): address of a register, option, name of the board. |
+| CRC     | CRC32 of the previous words. |
+
+The ids are in `litex_wr_nic/gateware/driver_table.py` and `litex_wr_nic/software/litex_nic/table.h`. The
+driver writes nothing to a board before it has checked the table, and leaves the boards without a table
+alone. It ignores the ids it does not know, and refuses another version: increase it for a change that the
+older drivers can't ignore.
