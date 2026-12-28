@@ -18,8 +18,6 @@ from litex.gen import *
 from litex.build.io             import DifferentialInput
 from litex.build.openfpgaloader import OpenFPGALoader
 
-from litex_boards.platforms import sqrl_acorn
-
 from litex.soc.interconnect.csr     import *
 from litex.soc.integration.soc_core import *
 from litex.soc.integration.builder  import *
@@ -36,6 +34,8 @@ from liteeth.phy.a7_1000basex import A7_1000BASEX
 from litex_wr_nic.gateware.qpll import SharedQPLL
 from litex_wr_nic.gateware.a7_2500basex import A7_2500BASEX32
 from litex_wr_nic.gateware.a7_5gbaser import A7_5GBASER
+from litex_wr_nic.acorn_baseboard import (ACORN_BASEBOARDS, ACORN_BASEBOARD_DEFAULT,
+    ACORN_STANDARD_RJ45_ERROR, acorn_baseboard, acorn_platform, pcie_gtp_loc_commands)
 from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
     sfp_index, add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
@@ -75,8 +75,7 @@ class CRG(LiteXModule):
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
-ACORN_ETH_PORTS = ["sfp0", "sfp1"]
-ACORN_SFP_PHYS  = {
+ACORN_SFP_PHYS = {
     "1000basex" : A7_1000BASEX,
     "2500basex" : A7_2500BASEX32,
     "5gbaser"   : A7_5GBASER,
@@ -116,9 +115,13 @@ class BaseSoC(LiteXWRNICSoC):
 
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
         with_rx_header=True, with_events=True, pcie_msi="msi",
-        eth_ports="sfp0,sfp1", sfp_phy=SFP_PHY_DEFAULT,
+        baseboard=ACORN_BASEBOARD_DEFAULT, eth_ports=None, sfp_phy=SFP_PHY_DEFAULT,
         with_traffic_tester=False, with_spi_flash=False, **kwargs):
-        eth_ports = parse_eth_ports(eth_ports, ACORN_ETH_PORTS, board="LiteX Acorn Baseboard Mini")
+        bb = acorn_baseboard(baseboard)
+        if eth_ports is not None and "rj45" in str(eth_ports).lower() and baseboard == "standard":
+            raise ValueError(ACORN_STANDARD_RJ45_ERROR)
+        eth_ports = parse_eth_ports(bb["eth_ports"] if eth_ports is None else eth_ports,
+            bb["eth_ports"], board=bb["name"])
         check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
         ethphy_cls      = ACORN_SFP_PHYS[sfp_phy]
         if with_traffic_tester:
@@ -126,8 +129,7 @@ class BaseSoC(LiteXWRNICSoC):
         eth_refclk_freq = ACORN_SFP_REFCLKS[sfp_phy]
 
         # Platform ---------------------------------------------------------------------------------
-        platform = sqrl_acorn.Platform(variant="cle-215+")
-        platform.add_extension(sqrl_acorn._litex_acorn_baseboard_mini_io, prepend=True)
+        platform = acorn_platform(baseboard, variant="cle-215+")
 
         # Clocking ---------------------------------------------------------------------------------
 
@@ -148,7 +150,7 @@ class BaseSoC(LiteXWRNICSoC):
         ports = "+".join(p.upper() for p in eth_ports)
         ports += "" if sfp_phy == SFP_PHY_DEFAULT else " " + SFP_PHYS[sfp_phy][1].split(",")[0]
         SoCMini.__init__(self, platform, sys_clk_freq,
-            ident         = f"LitePCIe/LiteEth NIC with LiteX Acorn Baseboard Mini ({ports})",
+            ident         = f"LitePCIe/LiteEth NIC with {bb['name']} ({ports})",
             ident_version = True,
         )
 
@@ -179,8 +181,7 @@ class BaseSoC(LiteXWRNICSoC):
         })
         self.comb += ClockSignal("refclk_pcie").eq(self.pcie_phy.pcie_refclk)
         self.pcie_phy.use_external_qpll(qpll_channel=self.qpll.get_channel("pcie"))
-        platform.toolchain.pre_placement_commands.append("reset_property LOC [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
-        platform.toolchain.pre_placement_commands.append("set_property LOC GTPE2_CHANNEL_X0Y7 [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
+        platform.toolchain.pre_placement_commands.extend(pcie_gtp_loc_commands(baseboard))
 
         # SPI Flash --------------------------------------------------------------------------------
 
@@ -211,15 +212,18 @@ class BaseSoC(LiteXWRNICSoC):
 
         # Ethernet ---------------------------------------------------------------------------------
 
-        # SFP polarity: RX inverted on the Acorn, TX inverted on the Acorn and on the baseboard. At
-        # 5GBASE-R a CSR sets it, for the GTP loopbacks (RX polarity = TX polarity, see A7_5GBASER).
+        # SFP polarity: on the Mini, RX inverted on the Acorn, TX inverted on the Acorn and on the
+        # baseboard. On the Standard (untested) the TX pair is swapped on the baseboard and the
+        # Acorn's polarity on that lane is not documented: same default, CSR-adjustable. At 5GBASE-R
+        # the CSR is also there on the Mini, for the GTP loopbacks (RX polarity = TX polarity, see
+        # A7_5GBASER).
         tx_polarity, rx_polarity = 0, 1
-        with_polarity_csr = (sfp_phy == "5gbaser")
+        with_polarity_csr = (baseboard == "standard") or (sfp_phy == "5gbaser")
         if with_polarity_csr:
             self.sfp_polarity = CSRStorage(fields=[
                 CSRField("tx", reset=tx_polarity, description="SFP GTP TX polarity inversion."),
                 CSRField("rx", reset=rx_polarity, description="SFP GTP RX polarity inversion."),
-            ], description="SFP polarity (all SFP ports).")
+            ], description="SFP polarity (all SFP ports; Standard baseboard: not verified on hardware).")
         self.ethphys = []
         for n, port in enumerate(eth_ports):
             phy_kwargs = dict(
@@ -247,11 +251,17 @@ class BaseSoC(LiteXWRNICSoC):
                 self.ethphy1 = ethphy_cls(**phy_kwargs)
             ethphy = getattr(self, f"ethphy{n}")
             if with_polarity_csr:
-                # GTP polarity ports driven by the PMA's polarity signals.
-                self.comb += [
-                    ethphy.pma.tx_polarity.eq(self.sfp_polarity.fields.tx),
-                    ethphy.pma.rx_polarity.eq(self.sfp_polarity.fields.rx),
-                ]
+                if hasattr(ethphy, "gtp_params"):
+                    ethphy.gtp_params.update(
+                        i_TXPOLARITY = self.sfp_polarity.fields.tx,
+                        i_RXPOLARITY = self.sfp_polarity.fields.rx,
+                    )
+                else:
+                    # 5GBASE-R: GTP polarity ports driven by the PMA's polarity signals.
+                    self.comb += [
+                        ethphy.pma.tx_polarity.eq(self.sfp_polarity.fields.tx),
+                        ethphy.pma.rx_polarity.eq(self.sfp_polarity.fields.rx),
+                    ]
             if with_traffic_tester:
                 add_traffic_tester(ethphy) # ethphyN_traffic_*.
             self.ethphys.append(ethphy)
@@ -318,7 +328,7 @@ def check_multiboot_sizes(*images):
 # Build --------------------------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="LiteX-LiteEth-NIC on Acorn Baseboard Mini.")
+    parser = argparse.ArgumentParser(description="LiteX-LiteEth-NIC on SQRL Acorn with a LiteX Acorn Baseboard (Mini or Standard).")
 
     # Build/Load/Flash Arguments.
     # ---------------------------
@@ -337,9 +347,11 @@ def main():
         help="Without the interrupts on request and the TX status in the host memory (LiteEthMACEvents).")
     parser.add_argument("--pcie-msi", default="msi", choices=["msi", "msi-x"],
         help="Interrupts: msi (default, one vector for all the ports) or msi-x (one per port and direction, not verified on hardware).")
+    parser.add_argument("--baseboard", default=ACORN_BASEBOARD_DEFAULT, choices=list(ACORN_BASEBOARDS),
+        help="LiteX Acorn Baseboard: mini (default) or standard (not verified on hardware yet).")
     add_eth_port_arguments(parser,
-        ports_help    = "sfp0, sfp1",
-        default_ports = "sfp0,sfp1",
+        ports_help    = "sfp0, sfp1 (Mini, default sfp0,sfp1) or sfp0 (Standard, default)",
+        default_ports = None,
         sfp_phys      = list(ACORN_SFP_PHYS))
     add_traffic_tester_argument(parser)
     parser.add_argument("--with-spi-flash", action="store_true",
@@ -352,7 +364,7 @@ def main():
         soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
             with_rx_header=not args.no_rx_header, with_events=not args.no_events,
             pcie_msi=args.pcie_msi,
-            eth_ports=args.eth_ports, sfp_phy=args.sfp_phy,
+            baseboard=args.baseboard, eth_ports=args.eth_ports, sfp_phy=args.sfp_phy,
             with_traffic_tester=args.with_traffic_tester, with_spi_flash=args.with_spi_flash)
     except ValueError as e:
         parser.error(str(e))

@@ -5,11 +5,11 @@ clock crossings. Board clock actuators and physical connections differ:
 
 | Target | FPGA / PHY | WR clock control | Console / WR SFP |
 | --- | --- | --- | --- |
-| `acorn_wr_nic.py` | CLE-215+, XC7A200T / GTP | Main and helper MMCM; optional main GTP TXPI | Baseboard Mini USB UART; SFP0, or `--sfp 1` |
+| `acorn_wr_nic.py` | CLE-215+, XC7A200T / GTP | Main and helper MMCM; optional main GTP TXPI | Baseboard Mini USB UART; SFP0, or `--sfp 1` (`--baseboard standard`: SFP0, see below) |
 | `spec_a7_wr_nic.py` | SPEC-A7 / GTP | Main AD5683R ×2, helper AD5683R ×1 | USB UART; SFP0 / J12 |
 | `hyvision_pcie_opt01_revf.py` | XC7K70T / GTX | Main and helper MMCM | J7 UART, pins 37/38; SFP0 / CN1, or `--sfp 1` for CN2 |
 | `tang_mega_138k_pro_wr.py` | GW5AST-138B / LiteEth raw SerDes | Main MS5351 PLL fraction (I2C), helper GW5A PLL phase steps | USB UARTBone/WR console; SFP0, or `--sfp 1` |
-| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini; `--eth-ports`: `sfp0,sfp1` (default) |
+| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | `--eth-ports`: Baseboard Mini `sfp0,sfp1` (default), Standard `sfp0` |
 | `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes, RGMII | Ethernet link check, or PCIe NIC (`--with-pcie`), no WR | UARTBone; `--eth-ports`: `sfp0` (default), `sfp1`, `rj45`, several with PCIe |
 | `spec_a7_liteeth_nic.py` | SPEC-A7 / GTP | Ethernet only, no WR | SFP0 / J12 |
 | `spec_a7_bringup.py` | SPEC-A7 XC7A35T / optional GTP | Bring-up SoC, no WR | USB UART; optional Ethernet on `--eth-sfp 0` (J12) or `1` |
@@ -130,7 +130,8 @@ identification or a calibration database match.
 `acorn_liteeth_nic.py` takes two options (`litex_wr_nic/eth_ports.py`):
 
 - `--eth-ports`: the connectors to use, comma-separated, one NIC interface each
-  in this order (`ethmac0`, `ethmac1`...): `sfp0`, `sfp1` or `sfp0,sfp1` (default).
+  in this order (`ethmac0`, `ethmac1`...): `sfp0`, `sfp1` or `sfp0,sfp1` (default)
+  on the Baseboard Mini, `sfp0` on the Standard one.
 - `--sfp-phy`: the line standard of the SFP cages, `1000basex` (default),
   `2500basex` or `5gbaser`. Both cages run at the same rate: they share the GTP Ethernet PLL.
 
@@ -171,7 +172,7 @@ no converter). It is the fastest standard of the GTP (6.6 Gb/s at most).
 - `ethphyN_control`, `ethphyN_status` and `ethphyN_rx_prbs_errors` control
   loopbacks and PRBS31. In near-end PMA loopback, TX and RX polarities that differ
   invert the data (block lock, but PRBS31 errors): set `sfp_polarity.rx` to 0 for
-  the test, then back to 1 for a cable.
+  the test (Mini), then back to 1 for a cable.
 - Media: passive DAC cables or multirate modules. 10G SFP+ optics with a
   fixed-rate CDR do not pass 5.15625 Gb/s, and there is no SFP rate-select control.
 - The PCIe Gen2 x1 link, shared by both ports, bounds the throughput of the host.
@@ -233,6 +234,37 @@ reload (CRC error), with a blank header after 6 s (watchdog); the operational im
 was then written again over PCIe from the fallback image. After a power off of the
 host, the operational image started from the flash and the host found it at boot,
 without a rescan. Not tested: a cold boot with a damaged operational image.
+
+### Acorn baseboards
+
+`--baseboard` (`acorn_liteeth_nic.py`, `acorn_wr_nic.py`) selects the LiteX Acorn
+Baseboard: `mini` (default) or `standard` (`litex_wr_nic/acorn_baseboard.py`).
+Both take the Acorn in an M.2 connector but route its GTP lanes differently:
+
+| Acorn pins (TX / RX) | GTP | Mini | Standard |
+| --- | --- | --- | --- |
+| B4 / B8 | X0Y4 | SFP1 | ECP5 link |
+| D5 / D11 | X0Y5 | SFP0 | PCIe x1 edge |
+| B6 / B10 | X0Y6 | SATA | M.2 SSD |
+| D7 / D9 | X0Y7 | PCIe x1 edge | SFP |
+
+The Standard baseboard also has an ECP5 with the RJ45 port (KSZ9031 RGMII PHY),
+the SFP's I2C/LOS/fault pins and the USB UART: the Acorn reaches none of them.
+An RJ45 NIC port on it would need an ECP5 design bridging the RGMII PHY to the
+Acorn over their SerDes link (not available). The Acorn UART pins are on headers
+J15 (TX, CLKREQ#) and J4 (RX, SMB_ALERT#, 1.8 V), and its JTAG is chained after
+the ECP5's (or alone with the J12 bypass jumper).
+
+The Standard support is written from the baseboard schematic (rev 0.95) and is
+not tested on hardware. To check on a Standard baseboard:
+
+- `acorn_liteeth_nic.py --baseboard standard`: PCIe enumeration (the PCIe GTP on
+  X0Y5), the SFP link at 1000BASE-X, then with `--sfp-phy 2500basex` and `5gbaser`.
+- The SFP polarity: the baseboard swaps the SFP TX pair and the Acorn's polarity
+  on that lane is not documented. The default is the Mini's (TX 0, RX 1); the
+  `sfp_polarity` CSR (`tx`, `rx` fields) changes it without a rebuild.
+- `acorn_wr_nic.py --baseboard standard`: the WR link on the SFP (no SFP EEPROM
+  reachable: the WR core's I2C goes to the baseboard's I2C-SPI bridge).
 
 ## Ethernet and bring-up builds
 

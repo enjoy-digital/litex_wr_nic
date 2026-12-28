@@ -2,7 +2,7 @@
 
 | Driver | Directory | Boards |
 | --- | --- | --- |
-| `litex_nic` | `litex_wr_nic/software/litex_nic` | LiteX Acorn Baseboard Mini: `acorn_liteeth_nic.py`, `acorn_wr_nic.py` (**not tested**). Tang Mega 138K Pro: `tang_mega_138k_pro_liteeth_nic.py --with-pcie` |
+| `litex_nic` | `litex_wr_nic/software/litex_nic` | LiteX Acorn Baseboard Mini, or Standard (**not tested**): `acorn_liteeth_nic.py`, `acorn_wr_nic.py` (**not tested**). Tang Mega 138K Pro: `tang_mega_138k_pro_liteeth_nic.py --with-pcie` |
 | `litepcie`  | `litex_wr_nic/software/kernel` | SPEC-A7 (`spec_a7_wr_nic.py`, `spec_a7_liteeth_nic.py`) and HyVision (`hyvision_pcie_opt01_revf.py`) |
 
 **Not tested:** `litex_nic` has not been tested on hardware with any White Rabbit image yet, nor its PTP

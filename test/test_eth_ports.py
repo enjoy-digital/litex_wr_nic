@@ -4,8 +4,8 @@
 # Copyright (c) 2026 Enjoy-Digital <enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Ethernet port options (--eth-ports, --sfp-phy), with the Acorn LiteEth NIC target built
-(no toolchain run)."""
+"""Ethernet port options (--eth-ports, --sfp-phy) and the Acorn baseboards (--baseboard), with the
+LiteEth NIC targets built (no toolchain run)."""
 
 import argparse
 import json
@@ -17,6 +17,8 @@ import pytest
 
 from litex_wr_nic.eth_ports import (SFP_PHYS, parse_eth_ports, check_sfp_phy, sfp_index,
     add_eth_port_arguments)
+from litex_wr_nic.acorn_baseboard import (ACORN_BASEBOARDS, acorn_platform,
+    pcie_gtp_loc_commands)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -72,16 +74,55 @@ def test_eth_port_arguments():
     with pytest.raises(SystemExit):
         parser.parse_args(["--sfp-phy", "10gbaser"])
 
-# Acorn LiteEth NIC --------------------------------------------------------------------------------
+# Acorn Baseboards ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("kwargs,ports,polarity_csr,phys", [
-    (dict(),                                        ["sfp0", "sfp1"], False, ["A7_1000BASEX"]*2),
-    (dict(sfp_phy="2500basex"),                     ["sfp0", "sfp1"], False, ["A7_2500BASEX32"]*2),
-    (dict(eth_ports="sfp1"),                        ["sfp1"],         False, ["A7_1000BASEX"]),
-    (dict(sfp_phy="5gbaser"),                       ["sfp0", "sfp1"], True,  ["A7_5GBASER"]*2),
-    (dict(sfp_phy="5gbaser", eth_ports="sfp1"),     ["sfp1"],         True,  ["A7_5GBASER"]),
+def _io_pins(baseboard):
+    """{(name, number, subsignal): pin} of a baseboard's Acorn-side IOs."""
+    pins = {}
+    for name, number, *items in ACORN_BASEBOARDS[baseboard]["io"]:
+        for item in items:
+            if type(item).__name__ == "Subsignal":
+                pins[(name, number, item.name)] = " ".join(c.identifiers[0] for c in item.constraints
+                    if type(c).__name__ == "Pins")
+    return pins
+
+
+def test_acorn_baseboards_swap_the_sfp_and_pcie_lanes():
+    # Mini: SFP0 on X0Y5 (D5/D11), PCIe on X0Y7 (D7/D9). Standard: PCIe on X0Y5, SFP on X0Y7.
+    mini, std = _io_pins("mini"), _io_pins("standard")
+    assert (mini[("sfp", 0, "txp")], mini[("sfp", 0, "rxp")]) == ("D5", "D11")
+    assert (mini[("pcie_x1", 0, "tx_p")], mini[("pcie_x1", 0, "rx_p")]) == ("D7", "D9")
+    assert (std[("sfp", 0, "txp")], std[("sfp", 0, "rxp")]) == ("D7", "D9")
+    assert (std[("pcie_x1", 0, "tx_p")], std[("pcie_x1", 0, "rx_p")]) == ("D5", "D11")
+    # Same M.2 refclk, PERST#, SMBus and UART pins on both.
+    for key in [("pcie_x1", 0, "clk_p"), ("pcie_x1", 0, "rst_n"), ("sfp_i2c", 0, "sda"),
+        ("sfp_i2c", 0, "scl"), ("serial", 0, "tx"), ("serial", 0, "rx")]:
+        assert mini[key] == std[key], key
+    assert ("sfp", 1, "txp") not in std
+    assert "GTPE2_CHANNEL_X0Y7" in pcie_gtp_loc_commands("mini")[1]
+    assert "GTPE2_CHANNEL_X0Y5" in pcie_gtp_loc_commands("standard")[1]
+
+
+def test_acorn_platforms_request_the_baseboard_pins():
+    for baseboard, nsfps in [("mini", 2), ("standard", 1)]:
+        platform = acorn_platform(baseboard)
+        for n in range(nsfps):
+            platform.request("sfp", n)
+        with pytest.raises(Exception):
+            platform.request("sfp", nsfps)
+
+
+@pytest.mark.parametrize("kwargs,ports,loc,polarity_csr,phys", [
+    (dict(),                                              ["sfp0", "sfp1"], "X0Y7", False, ["A7_1000BASEX"]*2),
+    (dict(sfp_phy="2500basex"),                           ["sfp0", "sfp1"], "X0Y7", False, ["A7_2500BASEX32"]*2),
+    (dict(eth_ports="sfp1"),                              ["sfp1"],         "X0Y7", False, ["A7_1000BASEX"]),
+    (dict(baseboard="standard"),                          ["sfp0"],         "X0Y5", True,  ["A7_1000BASEX"]),
+    (dict(baseboard="standard", sfp_phy="2500basex"),     ["sfp0"],         "X0Y5", True,  ["A7_2500BASEX32"]),
+    (dict(sfp_phy="5gbaser"),                             ["sfp0", "sfp1"], "X0Y7", True,  ["A7_5GBASER"]*2),
+    (dict(sfp_phy="5gbaser", eth_ports="sfp1"),           ["sfp1"],         "X0Y7", True,  ["A7_5GBASER"]),
+    (dict(baseboard="standard", sfp_phy="5gbaser"),       ["sfp0"],         "X0Y5", True,  ["A7_5GBASER"]),
 ])
-def test_acorn_liteeth_nic_ports(kwargs, ports, polarity_csr, phys):
+def test_acorn_liteeth_nic_ports(kwargs, ports, loc, polarity_csr, phys):
     r = _run_fresh("acorn_liteeth_nic.py", f"""
 with contextlib.redirect_stdout(io.StringIO()):
     soc = target.BaseSoC(**{kwargs!r})
@@ -102,9 +143,9 @@ print(json.dumps(dict(
 )))
 """)
     assert r["ports"] == ports and r["phys"] == phys
-    assert "GTPE2_CHANNEL_X0Y7" in r["loc"]
+    assert f"GTPE2_CHANNEL_{loc}" in r["loc"]
     assert r["polarity"] == polarity_csr
-    # 5GBASE-R: the polarity CSR drives the GTP's RXPOLARITY (else a constant).
+    # Standard (and 5GBASE-R): the polarity CSR drives the GTP's RXPOLARITY (else a constant).
     assert r["pol_csr"] == [polarity_csr]*len(ports)
     # 2500BASE-X/5GBASE-R: the SFP PHYs after the first take its TX clocks.
     if kwargs.get("sfp_phy") in ["2500basex", "5gbaser"]:
@@ -114,9 +155,12 @@ print(json.dumps(dict(
 
 
 @pytest.mark.parametrize("kwargs,match", [
+    (dict(baseboard="standard", eth_ports="sfp0,rj45"), "wired to the baseboard's ECP5"),
     (dict(eth_ports="rj45"),                            "rj45 is not an Ethernet port of LiteX Acorn Baseboard Mini"),
+    (dict(baseboard="standard", eth_ports="sfp1"),      "sfp1 is not an Ethernet port of LiteX Acorn Baseboard"),
     (dict(sfp_phy="10gbaser"),                          "not supported on the Acorn"),
     (dict(eth_rx_slots=64),                             "64 not supported (1 to 32"),
+    (dict(baseboard="max"),                             "unknown Acorn baseboard"),
 ])
 def test_acorn_liteeth_nic_rejects(kwargs, match):
     r = _run_fresh("acorn_liteeth_nic.py", f"""
@@ -128,3 +172,14 @@ except ValueError as e:
     print(json.dumps(str(e)))
 """)
     assert r is not None and match in r
+
+
+def test_acorn_wr_nic_checks_the_baseboard_sfp():
+    r = _run_fresh("acorn_wr_nic.py", """
+try:
+    target.BaseSoC(baseboard="standard", white_rabbit_sfp_connector=1)
+    print(json.dumps(None))
+except ValueError as e:
+    print(json.dumps(str(e)))
+""")
+    assert r is not None and "has no SFP1" in r
