@@ -9,7 +9,7 @@ clock crossings. Board clock actuators and physical connections differ:
 | `spec_a7_wr_nic.py` | SPEC-A7 / GTP | Main AD5683R ×2, helper AD5683R ×1 | USB UART; SFP0 / J12 |
 | `hyvision_pcie_opt01_revf.py` | XC7K70T / GTX | Main and helper MMCM | J7 UART, pins 37/38; SFP0 / CN1, or `--sfp 1` for CN2 |
 | `tang_mega_138k_pro_wr.py` | GW5AST-138B / LiteEth raw SerDes | Main MS5351 PLL fraction (I2C), helper GW5A PLL phase steps | USB UARTBone/WR console; SFP0, or `--sfp 1` |
-| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini SFP0 and SFP1 |
+| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini; `--eth-ports`: `sfp0,sfp1` (default) |
 | `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes | Ethernet link check only, no WR | UARTBone; SFP0, or `--sfp 1` |
 | `spec_a7_liteeth_nic.py` | SPEC-A7 / GTP | Ethernet only, no WR | SFP0 / J12 |
 | `spec_a7_bringup.py` | SPEC-A7 XC7A35T / optional GTP | Bring-up SoC, no WR | USB UART; optional Ethernet on `--eth-sfp 0` (J12) or `1` |
@@ -125,6 +125,35 @@ Acorn SFP EEPROM routing still requires the baseboard jumper/physical checks
 in [the bench guide](wr_usb_bench.md); a WR link alone does not verify module
 identification or a calibration database match.
 
+## Ethernet ports of the Acorn LiteEth NIC
+
+`acorn_liteeth_nic.py` takes two options (`litex_wr_nic/eth_ports.py`):
+
+- `--eth-ports`: the connectors to use, comma-separated, one NIC interface each
+  in this order (`ethmac0`, `ethmac1`...): `sfp0`, `sfp1` or `sfp0,sfp1` (default).
+- `--sfp-phy`: the line standard of the SFP cages, `1000basex` (default) or
+  `2500basex`. Both cages run at the same rate: they share the GTP Ethernet PLL.
+
+A PHY is reset when its link stays down for 2 s: after a power cycle of the link
+partner, a restart of the autonegotiation was not enough to get the link back.
+`eth_phy_status` shows whether the reference PLL, the shared QPLL and the GTPs
+completed their initialization.
+
+2500BASE-X (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`) uses the
+GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four
+code-groups per clock and LiteEth's 32-bit PCS (`litex_wr_nic/gateware/basex32.py`).
+LiteEth's `A7_2500BASEX` (8-bit PCS at 312.5 MHz) missed timing on the Acorn. Two
+clocks per direction at the GTP fill its clock region with the PCIe GTP, so the
+second SFP PHY takes its TX clocks from the first. A reset of the first PHY so interrupts the second one: it is
+not reset for a link that stays down while the second port has a link, and `ethphy0_reset` acts on both ports.
+Tested with `--eth-ports sfp1,sfp0` and no cable in SFP1: the reset counter of the first port does not move while the
+second one has its link, and the link comes back after a cut.
+
+Measured between two Acorns (Baseboard Mini, SFP0 to SFP0 over a passive DAC cable, `litex_nic`, Linux 6.8): TCP
+2.35 Gb/s one way, 2.16 Gb/s each way at the same time (60 s, no interface error, 6 of 42 million
+frames dropped), 1 GB identical each way.
+Timing met with WNS +0.206 ns.
+
 ## Ethernet and bring-up builds
 
 These designs do not include WR firmware or the WR console:
@@ -142,8 +171,8 @@ clock frequencies over UARTBone; see the
 [Tang guide](tang_mega_138k_pro.md#pll-a-or-pll-b).
 The Acorn images use the `litex_nic` driver, not tested with White Rabbit yet, the other ones
 `litepcie`: see [Linux drivers of the PCIe NIC](nic_driver.md).
-Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
-`eth_link_status` (bits 0/1 for SFP0/SFP1) over JTAGBone.
+Without a PCIe host, `acorn_liteeth_nic.py` reports the PCS links in
+`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link

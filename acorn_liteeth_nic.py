@@ -33,6 +33,9 @@ from liteeth.phy.a7_gtp       import QPLLSettings, QPLL
 from liteeth.phy.a7_1000basex import A7_1000BASEX
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
+from litex_wr_nic.gateware.a7_2500basex import A7_2500BASEX32
+from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
+    sfp_index, add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
 
 # CRG ----------------------------------------------------------------------------------------------
@@ -67,9 +70,20 @@ class CRG(LiteXModule):
 
 # BaseSoC ------------------------------------------------------------------------------------------
 
+ACORN_ETH_PORTS = ["sfp0", "sfp1"]
+ACORN_SFP_PHYS  = {
+    "1000basex" : A7_1000BASEX,
+    "2500basex" : A7_2500BASEX32,
+}
+
 class BaseSoC(LiteXWRNICSoC):
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
-        with_rx_header=True, with_events=True, pcie_msi="msi", **kwargs):
+        with_rx_header=True, with_events=True, pcie_msi="msi",
+        eth_ports="sfp0,sfp1", sfp_phy=SFP_PHY_DEFAULT, **kwargs):
+        eth_ports = parse_eth_ports(eth_ports, ACORN_ETH_PORTS, board="LiteX Acorn Baseboard Mini")
+        check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
+        ethphy_cls = ACORN_SFP_PHYS[sfp_phy]
+
         # Platform ---------------------------------------------------------------------------------
         platform = sqrl_acorn.Platform(variant="cle-215+")
         platform.add_extension(sqrl_acorn._litex_acorn_baseboard_mini_io, prepend=True)
@@ -78,19 +92,22 @@ class BaseSoC(LiteXWRNICSoC):
 
         self.crg = CRG(platform, sys_clk_freq, with_eth=True)
 
-        # Shared QPLL.
+        # Shared QPLL: one Ethernet PLL for all SFP cages (one line rate, --sfp-phy).
         self.qpll = SharedQPLL(platform,
             with_pcie           = True,
             with_eth            = True,
             eth_refclk_freq     = 156.25e6,
             eth_refclk_from_pll = True,
+            eth_linerate        = ethphy_cls.linerate,
         )
         self.qpll.enable_pll_refclk()
 
         # SoCMini ----------------------------------------------------------------------------------
 
+        ports = "+".join(p.upper() for p in eth_ports)
+        ports += "" if sfp_phy == SFP_PHY_DEFAULT else " " + SFP_PHYS[sfp_phy][1].split(",")[0]
         SoCMini.__init__(self, platform, sys_clk_freq,
-            ident         = "LitePCIe/LiteEth NIC with LiteX Acorn Baseboard Mini",
+            ident         = f"LitePCIe/LiteEth NIC with LiteX Acorn Baseboard Mini ({ports})",
             ident_version = True,
         )
 
@@ -124,35 +141,37 @@ class BaseSoC(LiteXWRNICSoC):
         platform.toolchain.pre_placement_commands.append("reset_property LOC [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
         platform.toolchain.pre_placement_commands.append("set_property LOC GTPE2_CHANNEL_X0Y7 [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
 
-        # Ethernet 0 -------------------------------------------------------------------------------
+        # Ethernet ---------------------------------------------------------------------------------
 
-        self.ethphy0 = A7_1000BASEX(
-            qpll_channel = self.qpll.get_channel("eth"),
-            data_pads    = self.platform.request("sfp", 0),
-            sys_clk_freq = sys_clk_freq,
-            rx_polarity  = 1,  # Inverted on Acorn.
-            tx_polarity  = 0,  # Inverted on Acorn and on baseboard.
-        )
-        self.platform.add_period_constraint(self.ethphy0.txoutclk, 1e9/62.5e6)
-        self.platform.add_period_constraint(self.ethphy0.rxoutclk, 1e9/62.5e6)
-        platform.add_false_path_constraints(self.ethphy0.txoutclk, self.ethphy0.rxoutclk, self.crg.cd_sys.clk)
-
-        # Ethernet 1 -------------------------------------------------------------------------------
-
-        self.ethphy1 = A7_1000BASEX(
-            qpll_channel = self.qpll.get_channel("eth"),
-            data_pads    = self.platform.request("sfp", 1),
-            sys_clk_freq = sys_clk_freq,
-            rx_polarity  = 1,  # Inverted on Acorn.
-            tx_polarity  = 0,  # Inverted on Acorn and on baseboard.
-        )
-        self.platform.add_period_constraint(self.ethphy1.txoutclk, 1e9/62.5e6)
-        self.platform.add_period_constraint(self.ethphy1.rxoutclk, 1e9/62.5e6)
-        platform.add_false_path_constraints(self.ethphy1.txoutclk, self.ethphy1.rxoutclk, self.crg.cd_sys.clk)
+        self.ethphys = []
+        for n, port in enumerate(eth_ports):
+            phy_kwargs = dict(
+                qpll_channel = self.qpll.get_channel("eth"),
+                data_pads    = self.platform.request("sfp", sfp_index(port)),
+                sys_clk_freq = sys_clk_freq,
+                rx_polarity  = 1,  # Inverted on Acorn.
+                tx_polarity  = 0,  # Inverted on Acorn and on baseboard.
+            )
+            # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a link
+            # stayed down until a PHY reset (autonegotiation restarts did not recover it).
+            phy_kwargs["link_down_reset_time"] = 2.0
+            # 2500BASE-X: TX clocks from the first SFP's PHY (clock region budget, see A7_2500BASEX32).
+            if n and sfp_phy == "2500basex":
+                phy_kwargs["tx_clocking"] = self.ethphys[0]
+            # Assigned to self.ethphyN directly: Migen names the PHY's signals after it.
+            if n == 0:
+                self.ethphy0 = ethphy_cls(**phy_kwargs)
+            else:
+                self.ethphy1 = ethphy_cls(**phy_kwargs)
+            ethphy = getattr(self, f"ethphy{n}")
+            self.ethphys.append(ethphy)
+            self.platform.add_period_constraint(ethphy.txoutclk, 1e9/ethphy.txoutclk_freq)
+            self.platform.add_period_constraint(ethphy.rxoutclk, 1e9/ethphy.rxoutclk_freq)
+            platform.add_false_path_constraints(ethphy.txoutclk, ethphy.rxoutclk, self.crg.cd_sys.clk)
 
         # PCIe NIC ---------------------------------------------------------------------------------
 
-        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0, self.ethphy1], driver="litex_nic",
+        self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, driver="litex_nic",
             eth_nrxslots   = eth_rx_slots,
             eth_ntxslots   = eth_tx_slots,
             with_rx_header = with_rx_header,
@@ -167,17 +186,35 @@ class BaseSoC(LiteXWRNICSoC):
             self.leds = LedChaser(
                 pads         = platform.request("user_led", 0),
                 sys_clk_freq = sys_clk_freq)
-        self.comb += platform.request("user_led", 2).eq(~self.ethphy0.link_up) # Inverted.
-        self.comb += platform.request("user_led", 3).eq(~self.ethphy1.link_up) # Inverted.
+        for n, ethphy in enumerate(self.ethphys[:2]):
+            self.comb += platform.request("user_led", 2 + n).eq(~ethphy.link_up) # Inverted.
 
         # Link Status (JTAGBone-readable, for host-less bench checks) ------------------------------
 
         self.eth_link_status = CSRStatus(fields=[
-            CSRField("sfp0", description="SFP0 1000BASE-X PCS link up (autonegotiation complete)."),
-            CSRField("sfp1", description="SFP1 1000BASE-X PCS link up (autonegotiation complete)."),
-        ])
-        self.specials += MultiReg(Cat(self.ethphy0.link_up, self.ethphy1.link_up),
+            CSRField(port, description=f"{port.upper()} PCS link up (autonegotiation complete).")
+            for port in eth_ports])
+        self.specials += MultiReg(Cat(*[ethphy.link_up for ethphy in self.ethphys]),
             self.eth_link_status.status)
+
+        # PHY Clocking/Init Status (JTAGBone/PCIe-readable): shows whether the Ethernet reference
+        # PLL, the shared QPLL and each PHY's GTP init sequences completed (a link that stays down
+        # with these low needs more than a PHY reset).
+        fields = [
+            CSRField("eth_pll_locked", description="156.25 MHz Ethernet reference PLL locked."),
+            CSRField("qpll_lock",      description="Shared QPLL (Ethernet channel) locked."),
+        ]
+        for n, port in enumerate(eth_ports):
+            fields += [
+                CSRField(f"phy{n}_tx_done", description=f"{port.upper()} GTP TX init sequence done."),
+                CSRField(f"phy{n}_rx_done", description=f"{port.upper()} GTP RX init sequence done."),
+            ]
+        self.eth_phy_status = CSRStatus(fields=fields)
+        self.specials += MultiReg(Cat(
+            self.crg.eth_pll.locked,
+            self.qpll.get_channel("eth").lock,
+            *[Cat(ethphy.tx_init.done, ethphy.rx_init.done) for ethphy in self.ethphys],
+        ), self.eth_phy_status.status)
 
 # Build --------------------------------------------------------------------------------------------
 
@@ -201,13 +238,19 @@ def main():
         help="Without the interrupts on request and the TX status in the host memory (LiteEthMACEvents).")
     parser.add_argument("--pcie-msi", default="msi", choices=["msi", "msi-x"],
         help="Interrupts: msi (default, one vector for all the ports) or msi-x (one per port and direction, not verified on hardware).")
+    add_eth_port_arguments(parser,
+        ports_help    = "sfp0, sfp1",
+        default_ports = "sfp0,sfp1",
+        sfp_phys      = list(ACORN_SFP_PHYS))
     args = parser.parse_args()
 
     # Build SoC.
     # ----------
     try:
         soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
-            with_rx_header=not args.no_rx_header, with_events=not args.no_events, pcie_msi=args.pcie_msi)
+            with_rx_header=not args.no_rx_header, with_events=not args.no_events,
+            pcie_msi=args.pcie_msi,
+            eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")

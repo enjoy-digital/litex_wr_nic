@@ -342,13 +342,15 @@ print("SOC " + json.dumps([mem.width, mem.depth, mem.init, get_csr_header(soc.cs
 FIRMWARE = dict(white_rabbit_cpu_firmware="unused.bram")
 
 @needs_gcc
-@pytest.mark.parametrize("target, kwargs, macs", [
-    ("acorn_liteeth_nic", dict(),   2),
-    ("acorn_liteeth_nic", dict(with_events=False),    2),
-    ("acorn_liteeth_nic", dict(with_rx_header=False), 2),
-    ("acorn_wr_nic",      FIRMWARE, 1),
+@pytest.mark.parametrize("target, kwargs, speeds", [
+    ("acorn_liteeth_nic", dict(),   [1000]*2),
+    ("acorn_liteeth_nic", dict(with_events=False),    [1000]*2),
+    ("acorn_liteeth_nic", dict(with_rx_header=False), [1000]*2),
+    ("acorn_liteeth_nic", dict(sfp_phy="2500basex"),  [2500]*2),
+    ("acorn_liteeth_nic", dict(eth_ports="sfp1"),     [1000]),
+    ("acorn_wr_nic",      FIRMWARE, [1000]),
 ], ids=str)
-def test_targets(parse, target, kwargs, macs):
+def test_targets(parse, target, kwargs, speeds):
     width, depth, words, header, constants, device_id = get_soc(target, kwargs)
     assert int(device_id, 16) == NIC_PCI_DEVICE_ID
     end = words.index(0)
@@ -358,7 +360,7 @@ def test_targets(parse, target, kwargs, macs):
     board = parse(words)
     check_board(board, header, constants)
     assert board["name"] == "sqrl_acorn"
-    assert [mac["link_speed"] for mac in board["macs"]] == [1000]*macs
+    assert [mac["link_speed"] for mac in board["macs"]] == speeds
     # The White Rabbit images have a PTP clock.
     assert (board["ptm_requester_control"] != NO_REG) == (target == "acorn_wr_nic")
 
