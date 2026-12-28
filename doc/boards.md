@@ -186,6 +186,9 @@ the frames dropped because the RX ring was full), 1 GB identical each way. Timin
 damages about 1 frame in 10 million at line rate, also seen as PRBS31 errors, and none in the loopbacks inside the
 boards.
 
+`--with-traffic-tester` (5GBASE-R) adds a frame generator and checker to the PHYs, for tests at line rate
+without the host: see [Ethernet traffic tester](eth_traffic_tester.md).
+
 ### Acorn flash updates over PCIe
 
 `acorn_liteeth_nic.py --with-spi-flash` adds an SPI flash master (LiteSPI, CSRs

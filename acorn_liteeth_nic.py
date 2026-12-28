@@ -39,6 +39,8 @@ from litex_wr_nic.gateware.a7_5gbaser import A7_5GBASER
 from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
     sfp_index, add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
+from litex_wr_nic.gateware.eth_traffic import (add_traffic_tester, add_traffic_tester_argument,
+    check_traffic_tester)
 from litex_wr_nic.gateware.fpga_reload import FPGAReload
 
 # CRG ----------------------------------------------------------------------------------------------
@@ -115,10 +117,12 @@ class BaseSoC(LiteXWRNICSoC):
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
         with_rx_header=True, with_events=True, pcie_msi="msi",
         eth_ports="sfp0,sfp1", sfp_phy=SFP_PHY_DEFAULT,
-        with_spi_flash=False, **kwargs):
+        with_traffic_tester=False, with_spi_flash=False, **kwargs):
         eth_ports = parse_eth_ports(eth_ports, ACORN_ETH_PORTS, board="LiteX Acorn Baseboard Mini")
         check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
         ethphy_cls      = ACORN_SFP_PHYS[sfp_phy]
+        if with_traffic_tester:
+            check_traffic_tester(ethphy_cls)
         eth_refclk_freq = ACORN_SFP_REFCLKS[sfp_phy]
 
         # Platform ---------------------------------------------------------------------------------
@@ -248,6 +252,8 @@ class BaseSoC(LiteXWRNICSoC):
                     ethphy.pma.tx_polarity.eq(self.sfp_polarity.fields.tx),
                     ethphy.pma.rx_polarity.eq(self.sfp_polarity.fields.rx),
                 ]
+            if with_traffic_tester:
+                add_traffic_tester(ethphy) # ethphyN_traffic_*.
             self.ethphys.append(ethphy)
             self.platform.add_period_constraint(ethphy.txoutclk, 1e9/ethphy.txoutclk_freq)
             self.platform.add_period_constraint(ethphy.rxoutclk, 1e9/ethphy.rxoutclk_freq)
@@ -335,6 +341,7 @@ def main():
         ports_help    = "sfp0, sfp1",
         default_ports = "sfp0,sfp1",
         sfp_phys      = list(ACORN_SFP_PHYS))
+    add_traffic_tester_argument(parser)
     parser.add_argument("--with-spi-flash", action="store_true",
         help="SPI flash master and FPGA reload CSRs, for flash updates over PCIe (tools/acorn_flash.py); --flash then writes the fallback and operational images.")
     args = parser.parse_args()
@@ -346,7 +353,7 @@ def main():
             with_rx_header=not args.no_rx_header, with_events=not args.no_events,
             pcie_msi=args.pcie_msi,
             eth_ports=args.eth_ports, sfp_phy=args.sfp_phy,
-            with_spi_flash=args.with_spi_flash)
+            with_traffic_tester=args.with_traffic_tester, with_spi_flash=args.with_spi_flash)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
