@@ -42,13 +42,13 @@ the lengths that change from frame to frame (`64-1518`) lose frames that are not
 
 5GBASE-R, Tang Mega 138K Pro and Acorn (Baseboard Mini, `sfp0,sfp1`) in the same PC, passive DAC cables:
 
-- Both ways at the same time, all the lengths from 64 to 1518 in turn: 767 million frames in 500 s, none lost or damaged
-  (Tang SFP0). The host reaches 3.2 Gb/s one way with the Acorn on PCIe Gen2 x1.
+- Both ways at the same time, both links at once, all the lengths from 64 to 1518 in turn: 5.5 billion frames in 30 min,
+  none lost or damaged. The host reaches 3.2 Gb/s one way with the Acorn on PCIe Gen2 x1.
 - Rate sent: 100 % by the Acorn. 95.5 % (64 bytes) to 99.6 % (1518 bytes) by the Tang, whose transmitter only starts frames
   on the first of the 8 bytes of a word.
-- Round trip: 0.82 to 0.83 us, 0.80 to 0.85 us from one frame to another.
-- The Tang's SFP1 loses its link for about 10 us, 5 to 10 times per minute in most runs: a few frames lost each time, no bad
-  FCS otherwise. Under investigation.
+- Round trip: 0.82 to 0.84 us, 0.80 to 0.86 us from one frame to another.
+- It showed the Tang's SFP1 losing its link for about 10 us, 8 to 21 times per 90 s: fixed by the SerDes signal detect
+  threshold, see "SFP1's receiver at 5GBASE-R" in the [Tang guide](tang_mega_138k_pro.md#10gbase-r).
 - Acorn without the LiteEth fix above: 12.5 % of the frames lost with `64-1518`, none with a fixed length but the first ones.
 
 10GBASE-R was not tested with the tester yet.
