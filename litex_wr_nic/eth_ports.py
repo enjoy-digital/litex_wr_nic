@@ -21,6 +21,7 @@ SFP_PHYS = {
     "1000basex" : (1.25e9,    "1000BASE-X, 1.25 Gb/s"),
     "2500basex" : (3.125e9,   "2500BASE-X, 3.125 Gb/s"),
     "5gbaser"   : (5.15625e9, "5GBASE-R, 5.15625 Gb/s"),
+    "10gbaser"  : (10.3125e9, "10GBASE-R, 10.3125 Gb/s"),
 }
 
 SFP_PHY_DEFAULT = "1000basex"

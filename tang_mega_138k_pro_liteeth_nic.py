@@ -15,8 +15,8 @@ PCS and autonegotiation instead of the WR endpoint. It checks the SFP physical l
 Ethernet interface. `--eth-ports rj45` checks the dock's RJ45 port (RGMII PHY) the same way.
 
 Ethernet ports (`--eth-ports`, one NIC interface each, in this order): `sfp0` and/or `sfp1` (SFP
-cages, Q1 lanes 0/1, line standard `--sfp-phy`: 1000basex by default or 2500basex), then `rj45`
-(RGMII, 1 Gb/s only). Default: `sfp0`. Several ports need `--with-pcie`.
+cages, Q1 lanes 0/1, line standard `--sfp-phy`: 1000basex by default, 2500basex, 5gbaser or
+10gbaser), then `rj45` (RGMII, 1 Gb/s only). Default: `sfp0`. Several ports need `--with-pcie`.
 
 PCIe NIC (`--with-pcie`): the dock's PCIe x4 edge (Gowin hard controller, LitePCIe GW5APCIEPHY)
 carries a LiteEth MAC on an SFP port (default) or the RJ45 port to the host, with the NIC driver of
@@ -38,7 +38,9 @@ an SFP port 1 = CDR lock, 2 = comma alignment, 3 = PCS link up. `--eth-ports sfp
 only) gives one NIC interface per SFP cage, with the two-lane SerDes configuration
 (gw5_q1_dual_config.py), CSRs ethphy0/1 and sfp0_/sfp1_ link events and clock meters; LEDs 1/2 =
 SFP0/SFP1 link up. `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1 --with-pcie`) runs both
-cages at 2500BASE-X (gw5_2500basex.py).
+cages at 2500BASE-X (gw5_2500basex.py), `--sfp-phy 10gbaser` or `5gbaser` at 10GBASE-R/5GBASE-R
+(gw5_10gbaser.py), from the dock's second reference clock (MS5351 PLL1, 125 MHz on Q1 REFCLK0);
+ethphyN_status then gives the PCS block lock and link, ethphyN_serdes_status the PLL/CDR locks.
 `rj45` after SFP ports (PCIe only) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both SFP cages),
 its receive clock in rj45_rx_clk_freq.
 
@@ -81,9 +83,12 @@ from litex_wr_nic.gateware.soc import LiteXWRNICSoC
 from litex_wr_nic.gateware.fpga_reload import FPGAReload
 from litex_wr_nic.gateware.wb_register import WishboneRegister
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
+from litex_wr_nic.gateware.gw5_pcie_pipelining import add_crossbar_pipelining, add_pcie_pipelining
 from litex_wr_nic.gateware.gw5_q1_dual_config import dual_serdes_csr
 from litex_wr_nic.gateware.gw5_q1_2500_config import serdes_2500_csr
+from litex_wr_nic.gateware.gw5_q1_10g_config import serdes_baser_csr
 from litex_wr_nic.gateware.gw5_2500basex import GW5_2500BASEX
+from litex_wr_nic.gateware.gw5_10gbaser import GW5_10GBASER, GW5_5GBASER
 
 # SerDes Configuration -----------------------------------------------------------------------------
 
@@ -284,13 +289,18 @@ TANG_ETH_PORTS = ["sfp0", "sfp1", "rj45"]
 TANG_SFP_PHYS  = {
     "1000basex" : (GW5_1000BASEX, False, "1000BASE-X"),
     "2500basex" : (GW5_2500BASEX, True,  "2500BASE-X"),
+    "5gbaser"   : (GW5_5GBASER,   True,  "5GBASE-R"),
+    "10gbaser"  : (GW5_10GBASER,  True,  "10GBASE-R"),
 }
+# Default --timing-margin (%), for the line standards built with one.
+TANG_TIMING_MARGINS = {"5gbaser": 6, "10gbaser": 4}
 
 class BaseSoC(LiteXWRNICSoC):
     with_csr_register = True
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
-        with_spi_flash=False, eth_rx_slots=4, eth_tx_slots=4, with_rx_header=True, with_events=False):
+        with_spi_flash=False, eth_rx_slots=4, eth_tx_slots=4, with_rx_header=True, with_events=False,
+        with_prbs=False):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -311,6 +321,8 @@ class BaseSoC(LiteXWRNICSoC):
         if sfp_both and (sfps != [0, 1] or not with_pcie):
             raise ValueError(f"--sfp-phy {sfp_phy} is only supported on both SFP cages "
                 "(--eth-ports sfp0,sfp1) with --with-pcie (its SerDes configuration covers both Q1 lanes).")
+        if with_prbs and not (sfps and issubclass(sfp_phy_cls, GW5_10GBASER)):
+            raise ValueError("--with-prbs: only the 5gbaser and 10gbaser PHYs have a PRBS checker.")
         if with_pcie and sfps and pcie_serdes_csr is None:
             raise ValueError("An SFP port with PCIe needs the PCIe SerDes configuration "
                 "(--pcie-serdes-csr) to combine with the SFP lanes'.")
@@ -318,6 +330,7 @@ class BaseSoC(LiteXWRNICSoC):
         # with_rj45 adds the RJ45 port after the SFP cages.
         eth_phy   = "1000basex" if sfps else "rgmii"
         with_rj45 = with_rj45 and bool(sfps)
+        sfp_baser = issubclass(sfp_phy_cls, GW5_10GBASER)
         if sys_clk_freq is None:
             sys_clk_freq = 75e6 if with_pcie else 50e6
         platform = sipeed_tang_mega_138k_pro.Platform()
@@ -400,8 +413,10 @@ class BaseSoC(LiteXWRNICSoC):
                 ethphy = sfp_phy_cls(platform, lane=n,
                     sys_clk_freq         = sys_clk_freq,
                     link_down_reset_time = 2.0,
+                    **({"with_prbs": True} if with_prbs else {}),
                 )
-                ethphy.pcs.add_csr(sys_clk_freq)
+                if not sfp_baser: # BASE-R: PCS status in ethphyN_status.
+                    ethphy.pcs.add_csr(sys_clk_freq)
                 self.add_module(name="ethphy" if nports == 1 else f"ethphy{i}", module=ethphy)
                 self.ethphys.append(ethphy)
                 platform.add_period_constraint(ethphy.cd_eth_tx.clk, 1e9/ethphy.tx_clk_freq)
@@ -436,25 +451,36 @@ class BaseSoC(LiteXWRNICSoC):
                 cd         = "sys",
                 bar0_size  = 0x100000,
             )
+            if sfp_baser:
+                add_pcie_pipelining(self.pcie_phy)
             # PERST# has no pull-up on the dock: standalone it would float and hold the NIC in reset.
             platform.toolchain.additional_cst_commands.append('IO_PORT "pcie_rst_n" PULL_MODE=UP;')
             self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=self.ethphys, with_ptm=False,
                 driver="litex_nic",
                 eth_nrxslots=eth_rx_slots, eth_ntxslots=eth_tx_slots,
                 with_rx_header=with_rx_header, with_events=with_events)
+            if sfp_baser:
+                add_crossbar_pipelining(self.pcie_endpoint.crossbar)
             # The GW5 SerDes needs a configuration (csr) for its PCIe quad; the LitePCIe IP has
             # none yet, so it is given here. serdesRetiming relaxes the hard-block paths.
             platform.toolchain.options["serdesRetiming"] = 1
+            if sfp_baser:
+                # The one that met timing at 10GBASE-R (1.9.12.04's default, not 1.9.12.02's).
+                platform.toolchain.options["place_option"] = 3
             tcl = platform.toolchain.additional_tcl_commands
             if eth_phy == "1000basex":
                 # The lanes use the wrapper's Q1 quad, not quads of their own.
                 for n, ethphy in zip(sfps, self.ethphys):
                     serdes = ethphy.serdes
-                    quads  = [s for s in serdes._fragment.specials
-                        if isinstance(s, Instance) and s.of == "GTR12_QUAD"]
-                    assert len(quads) == 1
-                    serdes._fragment.specials.remove(quads[0])
+                    if not sfp_baser: # GW5_10GBASER has already dropped its quad.
+                        quads = [s for s in serdes._fragment.specials
+                            if isinstance(s, Instance) and s.of == "GTR12_QUAD"]
+                        assert len(quads) == 1
+                        serdes._fragment.specials.remove(quads[0])
                     self.pcie_phy.add_q1_lane(n, serdes)
+                if sfp_baser:
+                    # Run time access to the lanes' SerDes registers (tools/tang_serdes.py).
+                    self.serdes_drp = self.pcie_phy.add_q1_drp()
                 # Replace the lane-only configurations written by LiteEth with the combined one
                 # (both lanes: the two-lane configuration, see gw5_q1_dual_config.py).
                 lane_csrs = []
@@ -463,9 +489,9 @@ class BaseSoC(LiteXWRNICSoC):
                     lane_csrs.append(tcl[i - 2][len("puts -nonewline $serdes_csr {"):-1])
                     del tcl[i - 3:i + 1]
                 if sfp_both:
-                    # GW5_2500BASEX writes no lane configuration: one configuration for both lanes.
+                    # These PHYs write no lane configuration: one configuration for both lanes.
                     assert not lane_csrs
-                    lane_csr = serdes_2500_csr
+                    lane_csr = serdes_baser_csr(ethphy.linerate) if sfp_baser else serdes_2500_csr
                 else:
                     assert len(lane_csrs) == len(sfps)
                     lane_csr = lane_csrs[0] if len(sfps) == 1 else dual_serdes_csr
@@ -575,32 +601,39 @@ def main():
     parser.add_argument("--with-spi-flash", action="store_true",
         help="SPI flash master and FPGA reload CSRs, for flash updates over PCIe or UARTBone "
              "(tools/tang_flash.py), for a board in a PCIe slot.")
+    parser.add_argument("--with-prbs", action="store_true",
+        help="PRBS31 generator and error counter in the 5gbaser/10gbaser PHYs (ethphyN_control/rx_prbs_errors).")
     parser.add_argument("--sys-clk-freq", default=None, type=float,
         help="System clock frequency (default: 50 MHz, 75 MHz with --with-pcie).")
     parser.add_argument("--output-dir", default=None,                        help="Build output directory.")
     for option in ["place", "route"]:
         parser.add_argument(f"--{option}-option", default=None, type=int,
             help=f"Gowin's {option}_option: another {'placement' if option == 'place' else 'routing'}, for a build that misses timing.")
-    parser.add_argument("--timing-margin", default=0, type=float,
-        help="Constrain the clocks this much faster than they run, in %% (default: 0).")
+    parser.add_argument("--timing-margin", default=None, type=float,
+        help="Constrain the clocks this much faster than they run, in %% (default: "
+             f"{', '.join(f'{m} for {phy}' for phy, m in TANG_TIMING_MARGINS.items())}; else 0).")
     parser.add_argument("--allow-timing-violations", action="store_true",
         help="Do not fail on timing violations after --build (for timing work: do not flash the image).")
     args = parser.parse_args()
+
+    timing_margin = args.timing_margin
+    if timing_margin is None:
+        timing_margin = TANG_TIMING_MARGINS.get(args.sfp_phy, 0)
 
     try:
         soc = BaseSoC(eth_ports=args.eth_ports, sfp_phy=args.sfp_phy, with_pcie=args.with_pcie,
             sys_clk_freq=args.sys_clk_freq, pcie_serdes_csr=args.pcie_serdes_csr,
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
             eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
-            with_rx_header=not args.no_rx_header, with_events=args.with_events,
+            with_rx_header=not args.no_rx_header, with_events=args.with_events, with_prbs=args.with_prbs,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))
     for option in ["place", "route"]:
         if getattr(args, f"{option}_option") is not None:
             soc.platform.toolchain.options[f"{option}_option"] = getattr(args, f"{option}_option")
-    if args.timing_margin:
-        tighten_clocks(soc.platform.toolchain, args.timing_margin)
+    if timing_margin:
+        tighten_clocks(soc.platform.toolchain, timing_margin)
     builder = Builder(soc, output_dir=args.output_dir,
         csr_csv=None if args.output_dir is None else f"{args.output_dir}/csr.csv")
     if args.build:
@@ -609,7 +642,7 @@ def main():
 
     if args.build and not args.allow_timing_violations:
         try:
-            check_timing(builder.output_dir, args.timing_margin)
+            check_timing(builder.output_dir, timing_margin)
         except ValueError as e:
             put_bitstreams_aside(builder.output_dir)
             raise SystemExit(f"Error: {e}")

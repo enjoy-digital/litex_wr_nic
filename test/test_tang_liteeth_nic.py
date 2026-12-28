@@ -256,7 +256,70 @@ print(json.dumps(dict(
     assert "0x9003a6" not in content
 
 
-@pytest.mark.parametrize("sfp_phy", ["2500basex"])
+@pytest.mark.parametrize("sfp_phy,phy,cpll,name", [
+    ("10gbaser", "GW5_10GBASER", "0x10A50408", "10GBASE-R"),
+    ("5gbaser",  "GW5_5GBASER",  "0x10A50808", "5GBASE-R"),
+])
+def test_pcie_nic_on_both_sfp_ports_at_baser(tmp_path, sfp_phy, phy, cpll, name):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy={sfp_phy!r}, with_pcie=True,
+    pcie_serdes_csr={str(csr)!r}, with_spi_flash=True, eth_rx_slots=8, eth_tx_slots=16)
+params = soc.pcie_phy.ip_params
+drp    = "PCIE_Controller_Top_pcie_tl_drp_"
+names  = ("ethmac0", "ethmac1", "pcie_dma0", "pcie_dma1", "sfp0_link_up_events", "sfp1_tx_clk_freq",
+    "sfp1_rx_clk_freq", "spiflash_mmap", "reload")
+print(json.dumps(dict(
+    tcl     = soc.platform.toolchain.additional_tcl_commands,
+    modules = [n for n in names if not hasattr(soc, n)],
+    phys    = [type(p).__name__ for p in soc.ethphys],
+    q1      = soc.pcie_phy.q1_lanes,
+    tx_data = [len(params[f"i_Customized_PHY_Top_q1_ln{{n}}_tx_data_i"]) for n in (0, 1)],
+    clks    = [params[f"o_Customized_PHY_Top_q1_ln{{n}}_tx_pcs_clkout_o"] is soc.ethphys[n].cd_eth_tx.clk
+        for n in (0, 1)],
+    quads   = sum(1 for p in soc.ethphys for s in p.pma._fragment.specials if getattr(s, "of", None) == "GTR12_QUAD"),
+    csrs    = [hasattr(p, "_serdes_status") and hasattr(p, "_link_resets") for p in soc.ethphys],
+    ident   = soc.identifier.mem.init,
+    slots   = [soc.ethmac1.rx_slots.constant, soc.ethmac1.tx_slots.constant],
+    place   = soc.platform.toolchain.options["place_option"],
+    drp     = [params[f"i_{{drp}}addr_i"] is soc.serdes_drp.drp_addr, params[f"o_{{drp}}rddata_o"] is soc.serdes_drp.drp_rdata],
+    flash   = soc.bus.slaves["spiflash"] is soc.spiflash_register.master,
+)))
+""")
+    assert r["modules"] == [] and r["phys"] == [phy]*2 and r["csrs"] == [True, True]
+    assert r["slots"] == [8, 16] and r["place"] == 3
+    assert r["drp"] == [True, True] and r["flash"]
+    # Both lanes in the PCIe SerDes wrapper, on their full 80-bit ports.
+    assert r["q1"] == [0, 1] and r["quads"] == 0
+    assert r["tx_data"] == [80, 80] and r["clks"] == [True, True]
+    assert name in "".join(map(chr, r["ident"]))
+    tcl = r["tcl"]
+    assert [c for c in tcl if c.startswith("set_csr")] == [f"set_csr gw5_pcie_{sfp_phy}.csr"]
+    assert sum(c.startswith("puts -nonewline $serdes_csr") for c in tcl) == 1
+    content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
+    # Both lanes' PLLs, Q1 REFCLK0 (125 MHz), then PCIe Q0.
+    assert f"0x90a00c,{cpll}" in content and f"0x90a20c,{cpll}" in content
+    assert "0x908760,0x00015010" in content
+    assert content.index("0x90a20c") < content.index("0x808760,0x0041C010")
+    assert "0x9003a6" not in content and "0x808708" not in content
+
+
+@pytest.mark.parametrize("sfp_phy", ["10gbaser", "5gbaser"])
+def test_combined_baser_configuration_gives_pcie_the_writes_of_2500basex(sfp_phy):
+    """PCIe access (and the flash update over it) must not depend on the SFP line standard."""
+    from litex_wr_nic.gateware.gw5_q1_10g_config import serdes_baser_csr
+    linerate = target.TANG_SFP_PHYS[sfp_phy][0].linerate
+    pcie = ("upar_write_driver(0x808760,0x0041C010)\n"
+            "upar_write_driver(0x90882c,0x01000300)\n"
+            "upar_write_driver(0xb000cc,0x02000000)\n")
+    def outside_q1(lane_csr):
+        writes = target._upar_write.findall(target.combine_serdes_csr(pcie, lane_csr))
+        return [(a, v) for a, v in writes if int(a, 16) >> 20 != 0x9]
+    assert outside_q1(serdes_baser_csr(linerate)) == outside_q1(target.serdes_2500_csr)
+
+
+@pytest.mark.parametrize("sfp_phy", ["2500basex", "5gbaser", "10gbaser"])
 def test_multi_gigabit_needs_both_sfp_ports_and_pcie(tmp_path, sfp_phy):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
@@ -271,6 +334,13 @@ def test_multi_gigabit_needs_both_sfp_ports_and_pcie(tmp_path, sfp_phy):
         target.BaseSoC(eth_ports="rj45", sfp_phy=sfp_phy, with_pcie=True)
     with pytest.raises(ValueError, match="pcie-serdes-csr"):
         target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy, with_pcie=True)
+
+
+def test_prbs_needs_a_baser_phy(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    with pytest.raises(ValueError, match="with-prbs"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", with_pcie=True, pcie_serdes_csr=str(csr), with_prbs=True)
 
 
 _MET = [("Recovery", 0.3, "sys_clk"), ("Removal", 0.2, "sys_clk")]
@@ -411,8 +481,6 @@ def test_tighten_clocks():
 
 
 def test_eth_ports_are_checked():
-    with pytest.raises(ValueError, match="5gbaser is not supported on the Tang"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="5gbaser", with_pcie=True)
     # Several ports need PCIe; the RJ45 port comes last; only the dock's connectors; no repeats.
     with pytest.raises(ValueError, match="several Ethernet ports"):
         target.BaseSoC(eth_ports="sfp0,rj45")

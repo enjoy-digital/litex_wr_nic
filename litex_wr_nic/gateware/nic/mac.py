@@ -53,7 +53,7 @@ class LiteEthPCIeMAC(LiteXModule):
     - events   : 1: interrupts on request and TX status in the host memory (LiteEthMACEvents).
     """
     def __init__(self, phy, nrxslots, ntxslots, eth_mtu=eth_mtu_default, with_sys_datapath=False,
-        with_rx_header=False, with_events=False, sys_clk_freq=125e6):
+        with_rx_header=False, with_events=False, sys_clk_freq=125e6, rx_cdc_depth=32):
         self.rx_slots  = CSRConstant(nrxslots)
         self.tx_slots  = CSRConstant(ntxslots)
         self.slot_size = CSRConstant(2**bits_for(eth_mtu))
@@ -65,6 +65,8 @@ class LiteEthPCIeMAC(LiteXModule):
             dw                = 64,
             with_sys_datapath = with_sys_datapath,
             eth_mtu           = eth_mtu,
+            rx_cdc_depth      = rx_cdc_depth,
+            rx_cdc_buffered   = rx_cdc_depth > 32,
         )
         self.interface = LiteEthMACPCIeInterface(nrxslots, ntxslots, eth_mtu, with_rx_header,
             with_events  = with_events,

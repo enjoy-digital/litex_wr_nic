@@ -54,10 +54,10 @@ def test_parse_eth_ports():
 def test_sfp_phys_and_line_rates():
     # Line rates the PHYs and transceiver PLLs are set from.
     assert SFP_PHYS["1000basex"][0] == 1.25e9 and SFP_PHYS["2500basex"][0] == 3.125e9
-    assert SFP_PHYS["5gbaser"][0] == 5.15625e9
+    assert SFP_PHYS["5gbaser"][0] == 5.15625e9 and SFP_PHYS["10gbaser"][0] == 10.3125e9
     check_sfp_phy("2500basex", ["1000basex", "2500basex"])
     with pytest.raises(ValueError, match="not supported on the X"):
-        check_sfp_phy("5gbaser", ["1000basex"], board="the X")
+        check_sfp_phy("10gbaser", ["1000basex"], board="the X")
     with pytest.raises(ValueError, match="unknown line standard"):
         check_sfp_phy("2500base-x", ["1000basex"])
 
@@ -115,7 +115,7 @@ print(json.dumps(dict(
 
 @pytest.mark.parametrize("kwargs,match", [
     (dict(eth_ports="rj45"),                            "rj45 is not an Ethernet port of LiteX Acorn Baseboard Mini"),
-    (dict(sfp_phy="10gbaser"),                          "unknown line standard"),
+    (dict(sfp_phy="10gbaser"),                          "not supported on the Acorn"),
     (dict(eth_rx_slots=64),                             "64 not supported (1 to 32"),
 ])
 def test_acorn_liteeth_nic_rejects(kwargs, match):
