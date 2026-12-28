@@ -186,6 +186,51 @@ the frames dropped because the RX ring was full), 1 GB identical each way. Timin
 damages about 1 frame in 10 million at line rate, also seen as PRBS31 errors, and none in the loopbacks inside the
 boards.
 
+### Acorn flash updates over PCIe
+
+`acorn_liteeth_nic.py --with-spi-flash` adds an SPI flash master (LiteSPI, CSRs
+only, clock through STARTUPE2), the ICAPE2 CSRs and a delayed reload from the
+flash to the NIC image. `tools/acorn_flash.py` then updates the flash from the PCIe
+host, without a JTAG cable (`tools/spi_flash.py` must be next to it; root, the
+NIC driver can stay loaded except for `--reload`):
+
+```sh
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv # Contents, boot status.
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv \
+    --bin <new image>/gateware/sqrl_acorn_operational.bin --reload
+```
+
+The flash holds two images, which every build produces:
+
+| Offset | File | Role |
+| --- | --- | --- |
+| 0x000000 | `sqrl_acorn_fallback.bin` | Started first, jumps to the operational image; runs itself when that one does not configure (CRC error, 2 s watchdog) |
+| 0x400000 | `sqrl_acorn_operational.bin` | The image that updates replace |
+
+An update only writes the operational image, so an interrupted one leaves a board
+that still starts with flash access. An image that configures but does not work on
+PCIe is not detected and needs JTAG. The tool checks files and flash contents with
+the bitstream's own CRC and refuses files built for another FPGA, for the other
+place or without `--with-spi-flash` (marked with USR_ACCESS), and an update
+without a complete fallback image at 0. It writes nothing to a device that is not an
+Acorn NIC, and Ctrl+C or a lost terminal do not stop the write of the fallback image. After `--reload` it reads the boot status
+and fails when the fallback image runs. The fallback image loads in x1 after the
+watchdog: after a cold boot it may appear on PCIe only after a rescan.
+
+To install both images the first time, either `--build --flash --with-spi-flash`
+over JTAG, or, from an image with the option loaded in RAM (`--load`), the tool
+with `--fallback <image>/gateware/sqrl_acorn_fallback.bin` as well (`--dump`
+saves the previous contents first). While the fallback image is written the flash
+has no boot image: do not power cycle, and rerun the command if it fails.
+
+Tested on a CLE-215+ on the Baseboard Mini, with the two 5GBASE-R ports: first
+installation over PCIe from an image in RAM, 6 reloads, then two damaged operational
+images. With an erased 64 KB block the fallback image was back on PCIe 5 s after the
+reload (CRC error), with a blank header after 6 s (watchdog); the operational image
+was then written again over PCIe from the fallback image. After a power off of the
+host, the operational image started from the flash and the host found it at boot,
+without a rescan. Not tested: a cold boot with a damaged operational image.
+
 ## Ethernet and bring-up builds
 
 These designs do not include WR firmware or the WR console:

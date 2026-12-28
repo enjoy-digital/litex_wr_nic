@@ -25,6 +25,7 @@ from litex.soc.integration.soc_core import *
 from litex.soc.integration.builder  import *
 
 from litex.soc.cores.clock import *
+from litex.soc.cores.icap  import ICAP
 from litex.soc.cores.led   import LedChaser
 
 from litepcie.phy.s7pciephy import S7PCIEPHY
@@ -38,6 +39,7 @@ from litex_wr_nic.gateware.a7_5gbaser import A7_5GBASER
 from litex_wr_nic.eth_ports import (SFP_PHYS, SFP_PHY_DEFAULT, parse_eth_ports, check_sfp_phy,
     sfp_index, add_eth_port_arguments)
 from litex_wr_nic.gateware.soc  import LiteXWRNICSoC
+from litex_wr_nic.gateware.fpga_reload import FPGAReload
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -86,10 +88,34 @@ ACORN_SFP_REFCLKS = {
     "5gbaser"   : 171.875e6,
 }
 
+# Flash offset of the operational image (NEXT_CONFIG_ADDR of the platform's fallback image).
+OPERATIONAL_OFFSET = 0x00400000
+
+# USR_ACCESS of the images with SPI flash access ("LXFL"): tools/acorn_flash.py refuses the others,
+# which would leave the board without a way to update its flash over PCIe.
+FLASH_ACCESS_ID = 0x4c58464c
+
+def set_flash_image_options(platform):
+    """Mark the bitstreams, and set the configuration watchdog of the multiboot pair to 2 s: the
+    platform's 0.5 s is about the load time of a 4 MB image (x4, 16 MHz)."""
+    toolchain = platform.toolchain
+    toolchain.bitstream_commands.append(
+        f"set_property BITSTREAM.CONFIG.USR_ACCESS 0x{FLASH_ACCESS_ID:08x} [current_design]")
+    timer = [c for c in toolchain.additional_commands if "BITSTREAM.CONFIG.TIMER_CFG" in c]
+    assert len(timer) == 1
+    toolchain.additional_commands[toolchain.additional_commands.index(timer[0])] = (
+        "set_property BITSTREAM.CONFIG.TIMER_CFG 0x0007ef40 [current_design]")
+
 class BaseSoC(LiteXWRNICSoC):
+    # No White Rabbit here: the SPI flash access takes CSR locations LiteXWRNICSoC reserves for it (all
+    # 32 are reserved or used otherwise); the other CSRs keep their addresses.
+    csr_map = {k: v for k, v in LiteXWRNICSoC.csr_map.items() if v not in range(20, 24)}
+    csr_map.update(spiflash_phy=20, spiflash=21, icap=22, reload=23)
+
     def __init__(self, sys_clk_freq=125e6, with_led_chaser=True, eth_rx_slots=16, eth_tx_slots=16,
         with_rx_header=True, with_events=True, pcie_msi="msi",
-        eth_ports="sfp0,sfp1", sfp_phy=SFP_PHY_DEFAULT, **kwargs):
+        eth_ports="sfp0,sfp1", sfp_phy=SFP_PHY_DEFAULT,
+        with_spi_flash=False, **kwargs):
         eth_ports = parse_eth_ports(eth_ports, ACORN_ETH_PORTS, board="LiteX Acorn Baseboard Mini")
         check_sfp_phy(sfp_phy, list(ACORN_SFP_PHYS), board="the Acorn")
         ethphy_cls      = ACORN_SFP_PHYS[sfp_phy]
@@ -151,6 +177,33 @@ class BaseSoC(LiteXWRNICSoC):
         self.pcie_phy.use_external_qpll(qpll_channel=self.qpll.get_channel("pcie"))
         platform.toolchain.pre_placement_commands.append("reset_property LOC [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
         platform.toolchain.pre_placement_commands.append("set_property LOC GTPE2_CHANNEL_X0Y7 [get_cells -hierarchical -filter {{NAME=~pcie_s7/*gtp_channel.gtpe2_channel_i}}]")
+
+        # SPI Flash --------------------------------------------------------------------------------
+
+        # Flash updates over PCIe (tools/acorn_flash.py): LiteSPI master CSRs only (BAR0 maps the
+        # CSRs), clock through STARTUPE2, then a reload from the flash through ICAPE2.
+        if with_spi_flash:
+            from litespi import LiteSPI
+            from litespi.phy.generic import LiteSPIPHY
+            from litespi.modules import S25FL256S
+            from litespi.opcodes import SpiNorFlashOpCodes as Codes
+            spiflash_pads      = platform.request("flash")
+            spiflash_pads.cs_n = platform.request("flash_cs_n")
+            # divisor 20: 6.25 MHz SCK, far from the sampling limit (STARTUPE2 + board delays); the
+            # CSR accesses over PCIe take as long as the transfers.
+            self.spiflash_phy = LiteSPIPHY(spiflash_pads, S25FL256S(Codes.READ_1_1_1),
+                device=platform.device, default_divisor=20, rate="1:1")
+            self.spiflash = LiteSPI(self.spiflash_phy, with_mmap=False, with_master=True)
+
+            # IPROG restarts from WBSTAR: 0 in an image without NEXT_CONFIG_ADDR (plain,
+            # operational), the operational image in a fallback one. The ICAP CSRs give the boot
+            # status (BOOTSTS) and the device's IDCODE.
+            self.icap = ICAP()
+            self.icap.add_reload()
+            self.icap.add_timing_constraints(platform, sys_clk_freq, self.crg.cd_sys.clk)
+            self.reload = FPGAReload(sys_clk_freq)
+            self.comb += self.icap.reload.eq(self.reload.active)
+            set_flash_image_options(platform)
 
         # Ethernet ---------------------------------------------------------------------------------
 
@@ -249,6 +302,13 @@ class BaseSoC(LiteXWRNICSoC):
             *[Cat(ethphy.tx_init.done, ethphy.rx_init.done) for ethphy in self.ethphys],
         ), self.eth_phy_status.status)
 
+def check_multiboot_sizes(*images):
+    """The fallback image has to end before the operational one, which has as much room."""
+    for image in images:
+        if os.path.getsize(image) > OPERATIONAL_OFFSET:
+            raise SystemExit(f"Error: {image} is larger than {OPERATIONAL_OFFSET} bytes, nothing written "
+                "(fewer slots or ports give a smaller image).")
+
 # Build --------------------------------------------------------------------------------------------
 
 def main():
@@ -275,6 +335,8 @@ def main():
         ports_help    = "sfp0, sfp1",
         default_ports = "sfp0,sfp1",
         sfp_phys      = list(ACORN_SFP_PHYS))
+    parser.add_argument("--with-spi-flash", action="store_true",
+        help="SPI flash master and FPGA reload CSRs, for flash updates over PCIe (tools/acorn_flash.py); --flash then writes the fallback and operational images.")
     args = parser.parse_args()
 
     # Build SoC.
@@ -283,7 +345,8 @@ def main():
         soc = BaseSoC(eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
             with_rx_header=not args.no_rx_header, with_events=not args.no_events,
             pcie_msi=args.pcie_msi,
-            eth_ports=args.eth_ports, sfp_phy=args.sfp_phy)
+            eth_ports=args.eth_ports, sfp_phy=args.sfp_phy,
+            with_spi_flash=args.with_spi_flash)
     except ValueError as e:
         parser.error(str(e))
     builder = Builder(soc, csr_csv=(os.path.join(args.output_dir, "csr.csv")
@@ -310,8 +373,18 @@ def main():
     # Flash FPGA.
     # -----------
     if args.flash:
-        prog = soc.platform.create_programmer()
-        prog.flash(0, builder.get_bitstream_filename(mode="flash"))
+        prog  = soc.platform.create_programmer()
+        image = builder.get_bitstream_filename(mode="flash")
+        if args.with_spi_flash:
+            # Multiboot: the fallback image at 0 jumps to the operational one, the only one that
+            # tools/acorn_flash.py then updates over PCIe.
+            operational = image.replace(".bin", "_operational.bin")
+            fallback    = image.replace(".bin", "_fallback.bin")
+            check_multiboot_sizes(operational, fallback)
+            prog.flash(OPERATIONAL_OFFSET, operational)
+            prog.flash(0x00000000,         fallback)
+        else:
+            prog.flash(0, image)
 
 if __name__ == "__main__":
     main()
