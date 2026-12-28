@@ -82,12 +82,21 @@ def test_configuration_changes_to_the_generated_writes():
     # CDR VCO bias 14 on both lanes (LiteEth's override), CTLE mode of lane 1.
     assert sorted(changes) == [((0x90025c, 0xd1), (0x90025c, 0x7d)), ((0x90045c, 0xd1), (0x90045c, 0x7d)),
         ((0x9005a7, 0), (0x9005a7, 0x60000000))]
-    # 5 Gb/s: the generator's bias.
+    # 5 Gb/s: the generator's bias, signal detect threshold 3 instead of 6 on both lanes.
     generated = _writes(serdes_baser_generated(5.15625e9))
     generated.remove((0x808708, 0x101))
     used = _writes(serdes_baser_csr(5.15625e9))
     used.remove((0x9083dc, 0x31))
-    assert used == generated
+    assert len(generated) == len(used)
+    changes = [(g, u) for g, u in zip(generated, used) if g != u]
+    assert sorted(changes) == [((0x90025c, 0xd1), (0x90025c, 0x71)), ((0x90045c, 0xd1), (0x90045c, 0x71))]
+
+
+def test_signal_detect_threshold():
+    """Threshold 3 ([7:5]) at both rates, on both lanes: SFP1 lost its link with the generator's 6."""
+    for linerate in (10.3125e9, 5.15625e9):
+        used = dict(_writes(serdes_baser_csr(linerate)))
+        assert [used[address] >> 5 for address in (0x90025c, 0x90045c)] == [3, 3]
 
 
 @pytest.mark.parametrize("linerate", [10.3125e9, 5.15625e9])
@@ -381,6 +390,23 @@ def test_link_down_reset():
             yield
     run_simulation(phy, {"sys": [gen()]}, clocks={"sys": 10, "eth_tx": 10, "eth_rx": 10})
     assert sum(1 for a, b in zip(resets, resets[1:]) if b and not a) >= 2
+
+
+def test_no_link_down_reset_with_the_prbs31_checker():
+    """PRBS31 has no blocks, so no link: the checker's enable (CSR) holds the reset off."""
+    phy = GW5_10GBASER(sipeed_tang_mega_138k_pro.Platform(), lane=0, with_prbs=True,
+        sys_clk_freq=1e6, link_down_reset_time=100e-6)
+    phy.clock_domains.cd_sys = ClockDomain()
+    counts = []
+    def gen():
+        for enable in (1, 0):
+            yield phy._control.fields.rx_prbs31_enable.eq(enable)
+            start = (yield phy.link_down_reset.count)
+            for _ in range(1500):
+                yield
+            counts.append((yield phy.link_down_reset.count) - start)
+    run_simulation(phy, {"sys": [gen()]}, clocks={"sys": 10, "eth_tx": 10, "eth_rx": 10})
+    assert counts[0] == 0 and counts[1] >= 1
 
 
 @pytest.mark.parametrize("seed", range(6))

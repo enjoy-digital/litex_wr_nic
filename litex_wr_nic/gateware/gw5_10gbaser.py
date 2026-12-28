@@ -95,11 +95,14 @@ class GW5_10GBASER(GW5_10G_BASER):
         self.comb += self.link_up.eq(pcs_link_up & ~self.cd_eth_rx.rst)
 
         # Reset: the PHY reset (CSR) and the link-down reset, as the BASE-X PHYs: the PCS only slips
-        # bits, it cannot restart the receiver when its clock recovery locked wrong.
+        # bits, it cannot restart the receiver when its clock recovery locked wrong. Held off while the
+        # PRBS31 checker is enabled: the pattern has no blocks, so no link, and is not a fault.
+        self.link_down_reset_hold = Signal() # In sys: the recovered clock can be stopped.
         self.link_down_reset = None
         if link_down_reset_time is not None:
             assert sys_clk_freq is not None
-            self.link_down_reset = LinkDownReset(self.link_up, sys_clk_freq, timeout=link_down_reset_time)
+            self.link_down_reset = LinkDownReset(self.link_up | self.link_down_reset_hold,
+                sys_clk_freq, timeout=link_down_reset_time)
             phy_reset  = self.reset
             self.reset = Signal()
             self.comb += phy_reset.eq(self.reset | self.link_down_reset.reset)
@@ -111,7 +114,10 @@ class GW5_10GBASER(GW5_10G_BASER):
         GW5_10G_BASER.add_csr(self)
         if self.link_down_reset is not None:
             self._link_resets = CSRStatus(32, description="PHY resets issued because the link stayed down.")
-            self.comb += self._link_resets.status.eq(self.link_down_reset.count)
+            self.comb += [
+                self._link_resets.status.eq(self.link_down_reset.count),
+                self.link_down_reset_hold.eq(self._control.fields.rx_prbs31_enable),
+            ]
 
 # GW5 5GBASE-R PHY ---------------------------------------------------------------------------------
 

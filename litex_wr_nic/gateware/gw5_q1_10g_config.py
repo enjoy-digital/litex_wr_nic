@@ -20,9 +20,14 @@ The same generator reproduces LiteEth's single-lane configurations exactly. Lite
 1.9.12.04 for the build too (its doc/gw5_10gbaser.md); with this configuration, 1.9.12.02 SP2 puts the
 same SerDes records in the bitstream.
 
-serdes_baser_csr() gives the writes to use, with four changes:
+serdes_baser_csr() gives the writes to use, with five changes:
 - CDR VCO bias at 10.3125 Gb/s: 14 as in Gowin's 10G Ethernet IP, not the generator's 8, which does
   not lock (LiteEth's _cdr_vco_bias, for both lanes).
+- Signal detect threshold: 3, as in Gowin's 10G Ethernet IP (same register, so also in _cdr_vco_bias),
+  not the generator's 6. At 5.15625 Gb/s with 6, SFP1 lost its block lock for about 10 us, 8 to 21 times
+  per 90 s, with real traffic but not with PRBS31: most likely long runs of equal bits (not in PRBS31, 31
+  at most) taken for a lost signal. 0 to 5: no loss, 7: no usable link; with 3,
+  a lost signal is still detected (one board, passive DAC cable from an Acorn).
 - No write to Q0's 0x808708 (q0.temp_param): Q0 is the PCIe quad, and the configurations tested with
   PCIe (1000BASE-X, 2500BASE-X) do not write it. Q0 so gets exactly the same writes as with them.
 - RX couple mode of lane 1: the generator (1.9.12.02 and 1.9.12.04) writes lane 0's 0x9082dc, but for
@@ -56,6 +61,9 @@ _ln1_couple_mode           = "upar_write_driver(0x9083dc,0x00000031) # q1.ln1.cf
 # Manual CTLE of lane 1 (10.3125 Gb/s): boost 9, attenuation 7, manual mode.
 _ln1_ctle_10g = [(0x9083d0, 0x00099991), (0x9083d4, 0x00077771), (0x9005a2, 0x00010000)] # Added.
 _ln1_ctle_mode_10g = (0x9005a7, 0x00000000, 0x60000000) # The generator's (automatic), manual.
+
+# Signal detect threshold ([7:5]) of both lanes at 5.15625 Gb/s: 3 instead of 6, same CDR VCO bias (8).
+_signal_detect_5g = [(0x90025c, 0x000000D1, 0x00000071), (0x90045c, 0x000000D1, 0x00000071)]
 
 # Helpers ------------------------------------------------------------------------------------------
 
@@ -95,6 +103,9 @@ def serdes_baser_csr(linerate=10.3125e9):
     if linerate == 10.3125e9:
         # At 5.15625 Gb/s the CDR VCO runs at half the rate: the generator's bias is kept (tested).
         for address, old, new in _cdr_vco_bias.values():
+            csr = _replace_write(csr, address, old, new)
+    else:
+        for address, old, new in _signal_detect_5g:
             csr = _replace_write(csr, address, old, new)
     for write in (_q0_temp_param, _ln1_couple_mode_generated):
         assert csr.count(write) == 1
