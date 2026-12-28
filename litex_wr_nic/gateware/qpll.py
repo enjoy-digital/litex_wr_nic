@@ -14,18 +14,20 @@ from liteeth.phy.a7_gtp import QPLLSettings, QPLL
 # Ethernet QPLL Dividers ---------------------------------------------------------------------------
 
 # VCO frequency per line rate: the GTP TX/RX output divider then gives the line rate (VCO*2/div):
-# /4 at 1.25 Gb/s, /2 at 3.125 Gb/s.
+# /4 at 1.25 Gb/s, /2 at 3.125 Gb/s, /1 at 5.15625 Gb/s.
 ETH_QPLL_VCO_FREQS = {
-    1.25e9  : 2.5e9,
-    3.125e9 : 3.125e9,
+    1.25e9    : 2.5e9,
+    3.125e9   : 3.125e9,
+    5.15625e9 : 2.578125e9,
 }
 
 # (Reference, line rate): (fbdiv, fbdiv_45), VCO = reference*fbdiv*fbdiv_45 (refclk_div = 1).
 ETH_QPLL_DIVIDERS = {
-    (125e6,    1.25e9)  : (4, 5),
-    (156.25e6, 1.25e9)  : (4, 4),
-    (125e6,    3.125e9) : (5, 5),
-    (156.25e6, 3.125e9) : (5, 4),
+    (125e6,     1.25e9)    : (4, 5),
+    (156.25e6,  1.25e9)    : (4, 4),
+    (125e6,     3.125e9)   : (5, 5),
+    (156.25e6,  3.125e9)   : (5, 4),
+    (171.875e6, 5.15625e9) : (3, 5), # 16.5 x 156.25 MHz: no integer divider from 156.25 MHz.
 }
 
 # Shared QPLL --------------------------------------------------------------------------------------

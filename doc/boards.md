@@ -131,10 +131,10 @@ identification or a calibration database match.
 
 - `--eth-ports`: the connectors to use, comma-separated, one NIC interface each
   in this order (`ethmac0`, `ethmac1`...): `sfp0`, `sfp1` or `sfp0,sfp1` (default).
-- `--sfp-phy`: the line standard of the SFP cages, `1000basex` (default) or
-  `2500basex`. Both cages run at the same rate: they share the GTP Ethernet PLL.
+- `--sfp-phy`: the line standard of the SFP cages, `1000basex` (default),
+  `2500basex` or `5gbaser`. Both cages run at the same rate: they share the GTP Ethernet PLL.
 
-A PHY is reset when its link stays down for 2 s: after a power cycle of the link
+At 1000BASE-X and 2500BASE-X, a PHY is reset when its link stays down for 2 s: after a power cycle of the link
 partner, a restart of the autonegotiation was not enough to get the link back.
 `eth_phy_status` shows whether the reference PLL, the shared QPLL and the GTPs
 completed their initialization.
@@ -154,6 +154,38 @@ Measured between two Acorns (Baseboard Mini, SFP0 to SFP0 over a passive DAC cab
 frames dropped), 1 GB identical each way.
 Timing met with WNS +0.206 ns.
 
+5GBASE-R (`A7_5GBASER`, `litex_wr_nic/gateware/a7_5gbaser.py`) wraps LiteEth's
+`A7_GTP_5G_BASER`: 64b/66b PCS, 64-bit datapath at 161.13 MHz (the MAC's width,
+no converter). It is the fastest standard of the GTP (6.6 Gb/s at most).
+
+- The preamble/CRC/padding stages of the MAC run in sys (64-bit at 125 MHz,
+  8 Gb/s): at 161.13 MHz the CRC checker missed timing by 1 ns.
+- The QPLL VCO (2.578125 GHz, 16.5 x 156.25 MHz) needs a 171.875 MHz reference,
+  which the Ethernet fabric PLL makes from the 200 MHz clock.
+- Each PHY has one MMCM per direction. As at 2500BASE-X, the second SFP PHY takes
+  its TX clocks from the first: the clock region of the GTP then uses all of its
+  12 clocks.
+- Only the first PHY resets the shared QPLL and the second follows its reset:
+  `ethphy0_reset` resets both SFP ports, `ethphy1_reset` only SFP1. There is no
+  link-down reset: the PCS restarts its RX side when it cannot reach block lock.
+- `ethphyN_control`, `ethphyN_status` and `ethphyN_rx_prbs_errors` control
+  loopbacks and PRBS31. In near-end PMA loopback, TX and RX polarities that differ
+  invert the data (block lock, but PRBS31 errors): set `sfp_polarity.rx` to 0 for
+  the test, then back to 1 for a cable.
+- Media: passive DAC cables or multirate modules. 10G SFP+ optics with a
+  fixed-rate CDR do not pass 5.15625 Gb/s, and there is no SFP rate-select control.
+- The PCIe Gen2 x1 link, shared by both ports, bounds the throughput of the host.
+- Needs three LiteEth fixes which are not upstream yet: the XGMII transmitter (without it, queued frames of
+  different lengths get lost), the receive packet FIFO of the MAC (it holds 4 frames, whatever their size: with
+  TCP both ways, about 10 % of the received frames were dropped, counted in `ethmacN_rx_datapath_drops`) and the
+  GTP DRP register 0x011 kept across RX resets (without it, a receiver can stay unusable after a driver reload).
+
+Measured between two Acorns (Baseboard Mini, SFP0 to SFP0 over a passive DAC cable, `litex_nic`, Linux 6.8): TCP
+3.32 Gb/s one way (the limit of the PCIe link), 2.5 Gb/s each way at the same time (60 s, no interface error; 0.35 % of
+the frames dropped because the RX ring was full), 1 GB identical each way. Timing met with WNS +0.227 ns. This cable
+damages about 1 frame in 10 million at line rate, also seen as PRBS31 errors, and none in the loopbacks inside the
+boards.
+
 ## Ethernet and bring-up builds
 
 These designs do not include WR firmware or the WR console:
@@ -172,7 +204,9 @@ clock frequencies over UARTBone; see the
 The Acorn images use the `litex_nic` driver, not tested with White Rabbit yet, the other ones
 `litepcie`: see [Linux drivers of the PCIe NIC](nic_driver.md).
 Without a PCIe host, `acorn_liteeth_nic.py` reports the PCS links in
-`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default) over JTAGBone.
+`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default; link up
+is autonegotiation complete at 1000BASE-X/2500BASE-X, block lock without high
+BER at 5GBASE-R) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link

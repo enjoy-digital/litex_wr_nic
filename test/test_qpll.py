@@ -17,6 +17,8 @@ def test_eth_qpll_dividers():
     assert SharedQPLL.get_eth_dividers(156.25e6, 1.25e9)  == (4, 4)
     assert SharedQPLL.get_eth_dividers(125e6,    3.125e9) == (5, 5)
     assert SharedQPLL.get_eth_dividers(156.25e6, 3.125e9) == (5, 4)
+    # 5GBASE-R: VCO 2.578125 GHz (16.5 x 156.25 MHz), from 171.875 MHz.
+    assert SharedQPLL.get_eth_dividers(171.875e6, 5.15625e9) == (3, 5)
 
 
 def test_eth_qpll_vco():
@@ -26,7 +28,8 @@ def test_eth_qpll_vco():
 
 
 @pytest.mark.parametrize("refclk,linerate,match", [
-    (171.875e6, 1.25e9,     "125 MHz, 156.25 MHz"),
+    (156.25e6,  5.15625e9,  "171.875 MHz"),       # VCO would be 1.875 GHz.
+    (171.875e6, 1.25e9,     "125 MHz, 156.25 MHz"), # VCO would be 3.4375 GHz.
     (125e6,     10.3125e9,  "none"),
 ])
 def test_eth_qpll_rejects_bad_pairs(refclk, linerate, match):

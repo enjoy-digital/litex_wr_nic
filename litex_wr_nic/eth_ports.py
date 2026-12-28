@@ -18,8 +18,9 @@ RGMII (1 Gb/s only) and take no option.
 
 # Name: (line rate, description). A target lists the ones it implements.
 SFP_PHYS = {
-    "1000basex" : (1.25e9,  "1000BASE-X, 1.25 Gb/s"),
-    "2500basex" : (3.125e9, "2500BASE-X, 3.125 Gb/s"),
+    "1000basex" : (1.25e9,    "1000BASE-X, 1.25 Gb/s"),
+    "2500basex" : (3.125e9,   "2500BASE-X, 3.125 Gb/s"),
+    "5gbaser"   : (5.15625e9, "5GBASE-R, 5.15625 Gb/s"),
 }
 
 SFP_PHY_DEFAULT = "1000basex"

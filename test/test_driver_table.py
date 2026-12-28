@@ -347,6 +347,7 @@ FIRMWARE = dict(white_rabbit_cpu_firmware="unused.bram")
     ("acorn_liteeth_nic", dict(with_events=False),    [1000]*2),
     ("acorn_liteeth_nic", dict(with_rx_header=False), [1000]*2),
     ("acorn_liteeth_nic", dict(sfp_phy="2500basex"),  [2500]*2),
+    ("acorn_liteeth_nic", dict(sfp_phy="5gbaser"),    [5000]*2),
     ("acorn_liteeth_nic", dict(eth_ports="sfp1"),     [1000]),
     ("acorn_wr_nic",      FIRMWARE, [1000]),
 ], ids=str)
