@@ -29,6 +29,8 @@ from migen import *
 
 from litepcie.phy.gw5apciephy import GW5APCIEPHY
 
+from litex_wr_nic.gateware.gw5_drp import GW5Q1DRP
+
 # Customized PHY lane port -> Q1 quad pin (lane L). Outputs of the module first, then its inputs.
 _lane_outputs = {
     "rx_data_o"        : "Q1_FABRIC_LN{L}_RXDATA_O",
@@ -143,17 +145,20 @@ class GW5APCIEPHYQ1(GW5APCIEPHY):
         self.q1_lanes = []
 
     def add_q1_lane(self, lane, serdes):
-        """Connect a LiteEth GW5SerDes (without its own quad) to Q1 lane `lane` of the wrapper."""
+        """Connect a LiteEth GW5SerDes (or alike, without its own quad) to Q1 lane `lane` of the wrapper."""
         assert lane in (0, 1) and lane not in self.q1_lanes
         self.q1_lanes.append(lane)
         p = f"Customized_PHY_Top_q1_ln{lane}_"
+        tx_data = serdes.tx_data # The wrapper's port is 80-bit.
+        if len(tx_data) < 80:
+            tx_data = Cat(tx_data, Constant(0, 80 - len(tx_data)))
         self.ip_params.update({
             f"i_{p}pma_rstn_i"        : ~serdes.reset,
             f"i_{p}pcs_rx_rst_i"      : serdes.reset,
             f"i_{p}pcs_tx_rst_i"      : serdes.reset,
             f"i_{p}tx_clk_i"          : serdes.tx_clk,
             f"i_{p}rx_clk_i"          : serdes.rx_clk,
-            f"i_{p}tx_data_i"         : Cat(serdes.tx_data, Constant(0, 80 - len(serdes.tx_data))),
+            f"i_{p}tx_data_i"         : tx_data,
             f"i_{p}tx_fifo_wren_i"    : 1,
             f"i_{p}rx_fifo_rden_i"    : ~serdes.rx_empty,
             f"o_{p}tx_pcs_clkout_o"   : serdes.tx_clk,
@@ -167,6 +172,22 @@ class GW5APCIEPHYQ1(GW5APCIEPHY):
             f"o_{p}rx_fifo_rdusewd_o" : serdes.rx_fifo_level,
             f"o_{p}tx_fifo_wrusewd_o" : serdes.tx_fifo_level,
         })
+
+    def add_q1_drp(self):
+        """CSR access to the Q1 registers, through the PCIe controller's DRP port (see gw5_drp.py)."""
+        drp = GW5Q1DRP(cd="crg_pcie") # Clock of the controller, not reset by PERST#.
+        p   = "PCIE_Controller_Top_pcie_tl_drp_"
+        self.ip_params.update({
+            f"i_{p}addr_i"     : drp.drp_addr,
+            f"i_{p}wrdata_i"   : drp.drp_wdata,
+            f"i_{p}strb_i"     : Constant(0xff, 8),
+            f"i_{p}wr_i"       : drp.drp_wr,
+            f"i_{p}rd_i"       : drp.drp_rd,
+            f"o_{p}ready_o"    : drp.drp_ready,
+            f"o_{p}rd_valid_o" : drp.drp_rvalid,
+            f"o_{p}rddata_o"   : drp.drp_rdata,
+        })
+        return drp
 
     def do_finalize(self):
         GW5APCIEPHY.do_finalize(self)

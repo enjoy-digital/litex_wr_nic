@@ -8,6 +8,7 @@
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -234,7 +235,7 @@ print(json.dumps(dict(
     assert r["phys"] == ["GW5_2500BASEX"]*2 and r["dw"] == [32, 32]
     assert r["q1"] == [0, 1] and r["tx_data"] == [80, 80]
     tcl = r["tcl"]
-    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_1000basex.csr"]
+    assert [c for c in tcl if c.startswith("set_csr")] == ["set_csr gw5_pcie_2500basex.csr"]
     content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
     # Both lanes' PLLs at 3.125 Gb/s (as generated from serdes_2500_toml()), then PCIe Q0.
     assert "0x90a00c,0x107D0208" in content and "0x90a20c,0x107D0208" in content
@@ -242,19 +243,225 @@ print(json.dumps(dict(
     assert "0x9003a6" not in content
 
 
-def test_2500basex_needs_both_sfp_ports_and_pcie(tmp_path):
+@pytest.mark.parametrize("sfp_phy,phy,cpll,name", [
+    ("10gbaser", "GW5_10GBASER", "0x10A50408", "10GBASE-R"),
+])
+def test_pcie_nic_on_both_sfp_ports_at_baser(tmp_path, sfp_phy, phy, cpll, name):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\nupar_write_driver(0x9003a6,0x00410000)\n")
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy={sfp_phy!r}, with_pcie=True,
+    pcie_serdes_csr={str(csr)!r}, with_spi_flash=True, eth_rx_slots=8, eth_tx_slots=16)
+params = soc.pcie_phy.ip_params
+drp    = "PCIE_Controller_Top_pcie_tl_drp_"
+names  = ("ethmac0", "ethmac1", "pcie_dma0", "pcie_dma1", "sfp0_link_up_events", "sfp1_tx_clk_freq",
+    "sfp1_rx_clk_freq", "spiflash_mmap", "reload")
+print(json.dumps(dict(
+    tcl     = soc.platform.toolchain.additional_tcl_commands,
+    modules = [n for n in names if not hasattr(soc, n)],
+    phys    = [type(p).__name__ for p in soc.ethphys],
+    q1      = soc.pcie_phy.q1_lanes,
+    tx_data = [len(params[f"i_Customized_PHY_Top_q1_ln{{n}}_tx_data_i"]) for n in (0, 1)],
+    clks    = [params[f"o_Customized_PHY_Top_q1_ln{{n}}_tx_pcs_clkout_o"] is soc.ethphys[n].cd_eth_tx.clk
+        for n in (0, 1)],
+    quads   = sum(1 for p in soc.ethphys for s in p.pma._fragment.specials if getattr(s, "of", None) == "GTR12_QUAD"),
+    csrs    = [hasattr(p, "_serdes_status") and hasattr(p, "_link_resets") for p in soc.ethphys],
+    ident   = soc.identifier.mem.init,
+    slots   = [soc.ethmac1.rx_slots.constant, soc.ethmac1.tx_slots.constant],
+    place   = soc.platform.toolchain.options["place_option"],
+    drp     = [params[f"i_{{drp}}addr_i"] is soc.serdes_drp.drp_addr, params[f"o_{{drp}}rddata_o"] is soc.serdes_drp.drp_rdata],
+    flash   = soc.bus.slaves["spiflash"] is soc.spiflash_register.master,
+)))
+""")
+    assert r["modules"] == [] and r["phys"] == [phy]*2 and r["csrs"] == [True, True]
+    assert r["slots"] == [8, 16] and r["place"] == 3
+    assert r["drp"] == [True, True] and r["flash"]
+    # Both lanes in the PCIe SerDes wrapper, on their full 80-bit ports.
+    assert r["q1"] == [0, 1] and r["quads"] == 0
+    assert r["tx_data"] == [80, 80] and r["clks"] == [True, True]
+    assert name in "".join(map(chr, r["ident"]))
+    tcl = r["tcl"]
+    assert [c for c in tcl if c.startswith("set_csr")] == [f"set_csr gw5_pcie_{sfp_phy}.csr"]
+    assert sum(c.startswith("puts -nonewline $serdes_csr") for c in tcl) == 1
+    content = next(c for c in tcl if c.startswith("puts -nonewline $serdes_csr"))
+    # Both lanes' PLLs, Q1 REFCLK0 (125 MHz), then PCIe Q0.
+    assert f"0x90a00c,{cpll}" in content and f"0x90a20c,{cpll}" in content
+    assert "0x908760,0x00015010" in content
+    assert content.index("0x90a20c") < content.index("0x808760,0x0041C010")
+    assert "0x9003a6" not in content and "0x808708" not in content
+
+
+def test_combined_baser_configuration_gives_pcie_the_writes_of_2500basex():
+    """PCIe access (and the flash update over it) must not depend on the SFP line standard."""
+    from litex_wr_nic.gateware.gw5_q1_10g_config import serdes_baser_csr
+    pcie = ("upar_write_driver(0x808760,0x0041C010)\n"
+            "upar_write_driver(0x90882c,0x01000300)\n"
+            "upar_write_driver(0xb000cc,0x02000000)\n")
+    def outside_q1(lane_csr):
+        writes = target._upar_write.findall(target.combine_serdes_csr(pcie, lane_csr))
+        return [(a, v) for a, v in writes if int(a, 16) >> 20 != 0x9]
+    assert outside_q1(serdes_baser_csr()) == outside_q1(target.serdes_2500_csr)
+
+
+@pytest.mark.parametrize("sfp_phy", ["2500basex", "10gbaser"])
+def test_multi_gigabit_needs_both_sfp_ports_and_pcie(tmp_path, sfp_phy):
     csr = tmp_path / "pcie_x4.csr"
     csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
-    with pytest.raises(ValueError, match="sfp-phy 2500basex"):
-        target.BaseSoC(eth_ports="sfp0", sfp_phy="2500basex", with_pcie=True, pcie_serdes_csr=str(csr))
+    for eth_ports in ("sfp0", "sfp1", "sfp0,rj45"):
+        with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+            target.BaseSoC(eth_ports=eth_ports, sfp_phy=sfp_phy, with_pcie=True, pcie_serdes_csr=str(csr))
+    with pytest.raises(ValueError, match=f"sfp-phy {sfp_phy} is only supported on both"):
+        target.BaseSoC(eth_ports="sfp0", sfp_phy=sfp_phy)
     with pytest.raises(ValueError, match="several Ethernet ports"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="2500basex")
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy)
     with pytest.raises(ValueError, match="no SFP port"):
-        target.BaseSoC(eth_ports="rj45", sfp_phy="2500basex", with_pcie=True)
-    with pytest.raises(ValueError, match="not supported"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="10gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
-    with pytest.raises(ValueError, match="5gbaser is not supported"):
-        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy="5gbaser", with_pcie=True, pcie_serdes_csr=str(csr))
+        target.BaseSoC(eth_ports="rj45", sfp_phy=sfp_phy, with_pcie=True)
+    with pytest.raises(ValueError, match="pcie-serdes-csr"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", sfp_phy=sfp_phy, with_pcie=True)
+
+
+def test_prbs_needs_a_baser_phy(tmp_path):
+    csr = tmp_path / "pcie_x4.csr"
+    csr.write_text("upar_write_driver(0x808760,0x0041C010)\n")
+    with pytest.raises(ValueError, match="with-prbs"):
+        target.BaseSoC(eth_ports="sfp0,sfp1", with_pcie=True, pcie_serdes_csr=str(csr), with_prbs=True)
+
+
+_MET = [("Recovery", 0.3, "sys_clk"), ("Removal", 0.2, "sys_clk")]
+
+_SDC = """create_clock -name clk50 -period 20.0 [get_ports {clk50}]
+create_clock -name eth_rx_clk -period 5.967 [get_nets {eth_rx_clk}]
+create_generated_clock -name sys_clk -source [get_ports {clk50}] -divide_by 30000 -multiply_by 48600 [get_pins {PLL/CLKOUT0}]
+set_false_path -from [get_clocks {eth_rx_clk}] -to [get_clocks {sys_clk}]"""
+
+def _timing_report(output_dir, setup, hold, fmax=81.5, paths=_MET, sdc=_SDC):
+    """paths: (table, slack, from clock)."""
+    pnr = output_dir / "gateware" / "impl" / "pnr"
+    pnr.mkdir(parents=True)
+    if sdc is not None:
+        (output_dir / "gateware" / "top.sdc").write_text(sdc)
+    content = "".join(f"""<tr>
+<td class="label">Numbers of {name} Violated Endpoints</td>
+<td>{n}</td>
+</tr>
+""" for name, n in (("Setup", setup), ("Hold", hold)) if n is not None)
+    for clock, constraint, reached in (("clk50", 50, 363.7), ("eth_rx_clk", 167.588, 170.1), ("sys_clk", 81, fmax)):
+        style    = ' style="color: #FF0000;" class = "error"' if reached < constraint else ""
+        content += f"""<tr>
+<td>6</td>
+<td>{clock}</td>
+<td>{constraint:.3f}(MHz)</td>
+<td{style}>{reached:.3f}(MHz)</td>
+<td>7</td>
+</tr>
+"""
+    for table in ("Setup", "Hold", "Recovery", "Removal"):
+        content += f"""<h3><a name="{table}_Slack_Table">{table} Paths Table</a></h3>\n<table class="detail_table">\n"""
+        content += "".join(f"""<tr>
+<td>1</td>
+<td>{slack:.3f}</td>
+<td>a_s0/Q</td>
+<td>b_s0/D</td>
+<td>{clock}:[R]</td>
+<td>sys_clk:[R]</td>
+</tr>
+""" for name, slack, clock in paths if name == table) + "</table>\n"
+    (pnr / "project_tr_content.html").write_text(content)
+
+
+@pytest.mark.parametrize("setup,hold,error", [
+    (0,  0,    None),
+    (48, 0,    "48 setup and 0 hold"),
+    (0,  3,    "0 setup and 3 hold"),
+    (0,  None, "No setup/hold summary"),
+])
+def test_timing_check(tmp_path, setup, hold, error):
+    _timing_report(tmp_path, setup, hold)
+    if error is None:
+        target.check_timing(tmp_path)
+    else:
+        with pytest.raises(ValueError, match=error):
+            target.check_timing(tmp_path)
+
+
+_SETUP = ("Setup", -0.055, "sys_clk")
+
+@pytest.mark.parametrize("report,margin,error", [
+    (dict(setup=2, hold=0, fmax=80.6, paths=[_SETUP]*2 + _MET), 8, None),
+    (dict(setup=2, hold=0, fmax=80.6, paths=[_SETUP]*2 + _MET), 0, "2 setup"),
+    (dict(setup=2, hold=0, fmax=74.9, paths=[_SETUP]*2 + _MET), 8, "2 setup"),
+    (dict(setup=2, hold=1, fmax=80.6, paths=[_SETUP]*2 + _MET), 8, "1 hold"),
+    (dict(setup=2, hold=0, fmax=80.6, paths=[_SETUP, ("Setup", -0.055, "clk50")] + _MET), 8, "between two clocks"),
+    (dict(setup=3, hold=0, fmax=80.6, paths=[_SETUP]*2 + _MET), 8, "only 2 of the 3"),
+    (dict(setup=0, hold=0, fmax=81.5, paths=[("Setup", 0.1, "clk50")] + _MET), 8, None),
+    (dict(setup=0, hold=0, fmax=81.5, paths=[_MET[0], ("Recovery", -0.1, "sys_clk"), _MET[1]]), 8, "recovery violated"),
+    (dict(setup=0, hold=0, fmax=81.5, paths=[_MET[0], ("Removal",  -0.1, "sys_clk")]), 0, "removal violated"),
+    (dict(setup=0, hold=0, fmax=81.5, paths=_MET[1:]), 0, "no recovery path"),
+    (dict(setup=0, hold=0, fmax=81.5, paths=_MET[:1]), 0, "no removal path"),
+])
+def test_timing_check_with_a_margin(tmp_path, report, margin, error):
+    """81 MHz constraint for a 75 MHz clock: the real frequency has to be met."""
+    _timing_report(tmp_path, **report)
+    if error is None:
+        target.check_timing(tmp_path, margin)
+    else:
+        with pytest.raises(ValueError, match=f"Timing not met.*{error}"):
+            target.check_timing(tmp_path, margin)
+
+
+_SYS_ROW = re.compile(r"<tr>\s*<td>6</td>\s*<td>sys_clk</td>.*?</tr>", re.DOTALL)
+
+@pytest.mark.parametrize("violated", [False, True])
+@pytest.mark.parametrize("doctor,error", [
+    (lambda c: _SYS_ROW.sub("", c),                                "no frequency reported for sys_clk"),
+    (lambda c: _SYS_ROW.sub("", c) +
+        "<h4>No timing paths to get frequency of sys_clk!</h4>",   "no frequency reported for sys_clk"),
+    (lambda c: c.replace("81.500(MHz)", "--"),                     "no frequency reported for sys_clk"),
+    (lambda c: c.replace("81.500(MHz)", "nan(MHz)"),               "no frequency reported for sys_clk"),
+    (lambda c: c.replace("81.500(MHz)", ".(MHz)"),                 "no frequency reported for sys_clk"),
+    (lambda c: c.replace("<td>sys_clk</td>", "<td>sys_clk_1</td>"), "no frequency reported for sys_clk"),
+    (lambda c: re.sub(r"[\d.]+\(MHz\)", "--", c),                  "clk50.*eth_rx_clk.*sys_clk"),
+    # Constraint not applied (Gowin's default clock).
+    (lambda c: c.replace("167.588(MHz)", "100.000(MHz)"),          "eth_rx_clk constrained to 100.0 MHz instead of 167.588"),
+])
+def test_timing_check_needs_every_constrained_clock(tmp_path, doctor, error, violated):
+    """A report that misses a clock does not list its violations: refuse it, also with none listed."""
+    _timing_report(tmp_path, setup=int(violated), hold=0, paths=[_SETUP]*violated + _MET)
+    target.check_timing(tmp_path, 8) # Accepted before.
+    report   = tmp_path / "gateware" / "impl" / "pnr" / "project_tr_content.html"
+    content  = report.read_text()
+    doctored = doctor(content)
+    assert doctored != content
+    report.write_text(doctored)
+    with pytest.raises(ValueError, match=f"Timing not met.*{error}"):
+        target.check_timing(tmp_path, 8)
+
+
+@pytest.mark.parametrize("sdc,error", [
+    (None,                                                             "No clock constraint"),
+    ("set_false_path -from [get_clocks {a}] -to [get_clocks {b}]",      "No clock constraint"),
+    (_SDC + "\ncreate_clock -period 8.0 [get_nets {other}]",            "Clock constraint not understood"),
+    (_SDC.replace("-source [get_ports {clk50}]", "-source [get_nets {x}]"), "Clock constraint not understood"),
+])
+def test_timing_check_needs_the_constraints(tmp_path, sdc, error):
+    _timing_report(tmp_path, 0, 0, sdc=sdc)
+    with pytest.raises(ValueError, match=error):
+        target.check_timing(tmp_path)
+
+
+def test_constrained_clocks(tmp_path):
+    """The clocks as LiteX writes them, after tighten_clocks."""
+    _timing_report(tmp_path, 0, 0)
+    assert target.constrained_clocks(tmp_path) == pytest.approx({"clk50": 50, "eth_rx_clk": 167.588, "sys_clk": 81}, rel=1e-5)
+
+
+def test_tighten_clocks():
+    class Toolchain:
+        clocks           = {"eth": [6.206, None]}
+        generated_clocks = [("sys", "clk50", 30, 45, None, "PLL/CLKOUT0")]
+    target.tighten_clocks(Toolchain, 4)
+    assert Toolchain.clocks == {"eth": [5.967, None]}
+    assert Toolchain.generated_clocks == [("sys", "clk50", 30000, 46800, None, "PLL/CLKOUT0")]
 
 
 def test_eth_ports_are_checked():

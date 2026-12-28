@@ -31,6 +31,7 @@ device before the delayed reload, then rescans the bus.
 
 import argparse
 import csv
+import math
 import mmap
 import os
 import sys
@@ -73,11 +74,15 @@ class PCIeBAR:
         # each byte access of a FIFO register such as master_rxtx would act as a full one).
         assert sys.byteorder == "little"
         self.words = memoryview(self.mem).cast("I")
-        regs = {}
+        regs      = {}
+        constants = {}
         for row in csv.reader(open(csr_csv)):
             if row and row[0] == "csr_register":
                 regs[row[1]] = _BARReg(self, int(row[2], 0))
-        self.regs = _BARRegs(regs)
+            if row and row[0] == "constant":
+                constants[row[1]] = row[2]
+        self.regs      = _BARRegs(regs)
+        self.constants = _BARRegs(constants)
 
     def close(self):
         self.words.release()
@@ -92,8 +97,9 @@ class SPIFlash:
         self.regs = {r: getattr(bus.regs, f"{name}_{r}") for r in (
             "master_cs", "master_phyconfig", "master_rxtx", "master_status", "mmap_write_config")}
         # SCK = sys/(2*(divisor+1)). At 75 MHz the build default (2, 12.5 MHz) reads one bit early
-        # (JEDEC ID 0xf7a00c for 0xef4018); 4 (7.5 MHz) reads correctly.
-        bus.regs.spiflash_phy_clk_divisor.write(4)
+        # (JEDEC ID 0xf7a00c for 0xef4018); 4 (7.5 MHz) reads correctly: not faster than 7.5 MHz.
+        sys_clk_freq = int(getattr(bus.constants, "config_clock_frequency", 75e6))
+        bus.regs.spiflash_phy_clk_divisor.write(max(4, math.ceil(sys_clk_freq/(2*7.5e6)) - 1))
 
     def xfer(self, value, nbytes):
         regs = self.regs
