@@ -35,7 +35,6 @@ from litex.soc.cores.led            import LedChaser
 from litex.soc.cores.spi.spi_master import SPIMaster
 
 from litepcie.phy.s7pciephy import S7PCIEPHY
-from litepcie.software      import generate_litepcie_software_headers
 
 from litescope import LiteScopeAnalyzer
 
@@ -392,7 +391,9 @@ class BaseSoC(LiteXWRNICSoC):
         # PCIe NIC ---------------------------------------------------------------------------------
 
         if with_pcie and with_white_rabbit:
-            self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0], with_timing_constraints=False)
+            # The litex_nic driver has not been tested with a White Rabbit image yet.
+            self.add_pcie_nic(pcie_phy=self.pcie_phy, eth_phys=[self.ethphy0], with_timing_constraints=False,
+                driver="litex_nic")
             self.add_pcie_ptm()
 
         # Etherbone --------------------------------------------------------------------------------
@@ -451,7 +452,8 @@ class BaseSoC(LiteXWRNICSoC):
 # Build --------------------------------------------------------------------------------------------
 
 def main():
-    parser = argparse.ArgumentParser(description="LiteX-WR-NIC on Acorn Baseboard Mini.")
+    parser = argparse.ArgumentParser(description="LiteX-WR-NIC on Acorn Baseboard Mini "
+        "(PCIe NIC with the litex_nic driver: not tested with White Rabbit yet).")
 
     # Build/Load/Flash Arguments.
     # ---------------------------
@@ -476,8 +478,6 @@ def main():
 
     parser.add_argument("--skip-firmware-build", action="store_true",
         help="Reuse firmware built separately (for example the read-only bench profile).")
-    parser.add_argument("--skip-software-headers", action="store_true",
-        help="Do not overwrite the checked-in PCIe software headers.")
 
     # Probes.
     # -------
@@ -520,11 +520,6 @@ def main():
         if args.output_dir else "test/csr.csv"), **(
         {} if args.output_dir is None else {"output_dir": args.output_dir}))
     builder.build(run=args.build)
-
-    # Generate PCIe C Headers.
-    # ------------------------
-    if not args.skip_software_headers:
-        generate_litepcie_software_headers(soc, "litex_wr_nic/software/kernel")
 
     # Load FPGA.
     # ----------
