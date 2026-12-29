@@ -246,6 +246,9 @@ class BaseSoC(LiteXWRNICSoC):
             else:
                 self.ethphy1 = ethphy_cls(**phy_kwargs)
             ethphy = getattr(self, f"ethphy{n}")
+            if sfp_phy == "1000basex":
+                # ethphyN_pcs_status: link, SGMII, and the link partner's word (speed of a copper module).
+                ethphy.pcs.add_csr(sys_clk_freq)
             if with_polarity_csr:
                 # GTP polarity ports driven by the PMA's polarity signals.
                 self.comb += [
