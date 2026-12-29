@@ -11,6 +11,7 @@ from litex.soc.interconnect.csr import CSRConstant
 from liteeth.common   import *
 from liteeth.mac.core import LiteEthMACCore
 
+from litex_wr_nic.gateware.nic.link import LiteEthLinkStatus, get_link_signals
 from litex_wr_nic.gateware.nic.ring_sram import LiteEthMACSRAM, rx_header_length
 
 # MAC PCIe Interface -------------------------------------------------------------------------------
@@ -78,6 +79,14 @@ class LiteEthPCIeMAC(LiteXModule):
             self.core.source.connect(self.interface.sink),
         ]
 
+        # Link state, for the PHYs that report it.
+        link = get_link_signals(phy)
+        if link is not None:
+            self.link = LiteEthLinkStatus(*link)
+
     # CSRs without the core/interface prefixes (as LiteEthMAC).
     def get_csrs(self):
-        return self.interface.get_csrs() + self.core.get_csrs()
+        csrs = self.interface.get_csrs() + self.core.get_csrs()
+        if hasattr(self, "link"):
+            csrs += self.link.get_csrs()
+        return csrs

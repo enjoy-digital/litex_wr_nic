@@ -76,6 +76,24 @@ LiteX fix as with it (two Acorns at 5GBASE-R). The fix is not upstream yet. If s
 stops the interfaces; to recover, run `./rescan.py`: it unloads the driver, removes the board from the bus and
 finds it again.
 
+### Link state
+
+Linux knows the state and the speed of the links: `ip link` (`NO-CARRIER` when the link is down), `ethtool litexnic0`,
+`/sys/class/net/litexnic0/speed`, and a line in the kernel log at each change (`Link is up, 100 Mb/s, full duplex`).
+The driver reads them every second while the interface is up, in one register per port:
+
+| `ethmacN_link_status` | |
+| --- | --- |
+| Bit 0      | Link up. |
+| Bit 1      | Full duplex, as the link partner says. The MAC has no half duplex: with a half duplex partner, frames are lost. |
+| Bit 2      | Autonegotiation. |
+| Bits 31-16 | Speed in Mb/s, only valid with the link up. |
+
+- A link that goes down and up again at the same speed between two reads is not seen.
+- The speed can't be set from Linux: the PHY negotiates it, or it is the one of the image.
+- The register is an optional entry of the driver table. Without it (older image, or PHY that doesn't report its
+  link: `acorn_wr_nic.py`), the link is always up and has no speed, as before. An older driver ignores it.
+
 ### Driver table
 
 The build writes a table in the identifier memory (CSR address `0x800`), after the identifier and its

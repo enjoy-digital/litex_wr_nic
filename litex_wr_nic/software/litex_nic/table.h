@@ -66,6 +66,7 @@ struct ethmac_csr_addresses {
 	uint32_t sram_reader_pcie_host_addrs_addr;
 	uint32_t sram_reader_start_addr;
 	uint32_t sram_reader_level_addr;
+	uint32_t link_status_addr; /* Only when the PHY reports its link */
 	/* Only with the events */
 	uint32_t sram_reader_command_addr;
 	uint32_t sram_events_enable_addr;
@@ -167,6 +168,7 @@ static const struct litex_nic_table_entry litex_nic_mac_entries[] = {
 	MAC_REG(0x5b, sram_reader_pcie_host_addrs, LITEX_NIC_TABLE_REQUIRED | LITEX_NIC_TABLE_SLOTS),
 	MAC_REG(0x5c, sram_reader_start,           LITEX_NIC_TABLE_REQUIRED),
 	MAC_REG(0x5d, sram_reader_level,           LITEX_NIC_TABLE_REQUIRED),
+	MAC_REG(0x5e, link_status,                 0),
 	MAC_REG(0x60, sram_reader_command,         LITEX_NIC_TABLE_EVENTS),
 	MAC_REG(0x61, sram_events_enable,          LITEX_NIC_TABLE_EVENTS),
 	MAC_REG(0x62, sram_events_status_addr,     LITEX_NIC_TABLE_EVENTS),

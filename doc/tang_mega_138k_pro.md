@@ -250,8 +250,8 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   follows the speed that the PHY negotiated and reports between the frames
   (RGMII in-band status, `ethphyN_rx_inband_status`: bit 0 link, bits 1-2 speed
   (0: 10, 1: 100, 2: 1000 Mb/s), bit 3 full duplex); a PHY that reports no link
-  leaves it at the last speed, 1000 Mb/s after a reset. The driver doesn't know
-  the speed: Linux shows none, and the link always up. Tested on hardware
+  leaves it at the last speed, 1000 Mb/s after a reset. Linux shows the
+  link and its speed ([link state](nic_driver.md#link-state)). Tested on hardware
   with a USB adapter (AX88179), `--eth-ports rj45`, TCP sent/received: 941/897,
   94.0/94.1 and 9.4/9.2 Mb/s, copies identical each way, both directions at
   once, 19 random speed changes, interface down/up under traffic at 10 Mb/s.

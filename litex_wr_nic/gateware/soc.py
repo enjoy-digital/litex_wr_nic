@@ -28,11 +28,12 @@ from litepcie.phy.s7pciephy import S7PCIEPHY
 from litex_wr_nic.gateware.nic import sram
 sys.modules["liteeth.mac.sram"] = sram #  Replace Liteeth SRAM with our custom implementation.
 from litex_wr_nic.gateware.nic.dma import LitePCIe2WishboneDMA
+from litex_wr_nic.gateware.nic.link import LINK_SPEEDS
 from litex_wr_nic.gateware.nic.mac import LiteEthPCIeMAC
 from litex_wr_nic.gateware.wb_register import (CSRInterconnectRegister, PipelinedWishbone2CSR,
     replace_logic)
 
-from litex_wr_nic.gateware.driver_table import (LINK_SPEEDS, NIC_PCI_DEVICE_ID, reserve_driver_table,
+from litex_wr_nic.gateware.driver_table import (NIC_PCI_DEVICE_ID, reserve_driver_table,
     set_driver_table)
 from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 

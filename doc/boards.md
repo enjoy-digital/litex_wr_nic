@@ -138,8 +138,8 @@ At 1000BASE-X and 2500BASE-X, a PHY is reset when its link stays down for 2 s: a
 partner, a restart of the autonegotiation was not enough to get the link back.
 With `1000basex`, a copper SFP module that uses SGMII also works at 10 and 100 Mb/s, full duplex only: the PHY
 detects SGMII and follows the speed of the module (`ethphyN_pcs_status`: bit 0 link, bit 1 SGMII, bits 26-27 speed:
-0: 10, 1: 100, 2: 1000 Mb/s). A module that only does 1000BASE-X towards the board stays at 1000 Mb/s. The driver
-doesn't know the speed: Linux shows none. Needs LiteEth with the SGMII 10/100 fixes. Tested between two Acorns (DAC on
+0: 10, 1: 100, 2: 1000 Mb/s). A module that only does 1000BASE-X towards the board stays at 1000 Mb/s. Linux
+shows the speed ([link state](nic_driver.md#link-state)). Needs LiteEth with the SGMII 10/100 fixes. Tested between two Acorns (DAC on
 SFP0, a bench image where one of them announces the speed as an SGMII module does), TCP each way: 941, 94 and
 9.1-9.3 Mb/s, frames of all sizes both ways without loss (333000 at 100 Mb/s each way, 22600 at 10 Mb/s). **Not tested with
 an SGMII module**: the two copper modules of the bench use 1000BASE-X (941 Mb/s each way). In a PCIe slot, the

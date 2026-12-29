@@ -74,7 +74,8 @@ MAC_OPTIONS = [ # Not defined: 0.
     "RX_RING", "RX_HEADER", "EVENTS",
 ]
 
-# Registers of a port (ethmacn_*). The last ones are only there with the events.
+# Registers of a port (ethmacn_*). The last ones are only there with the events, link_status when the PHY
+# reports its link.
 MAC_CSRS = {
     0x50: "sram_writer_errors",
     0x51: "sram_writer_enable",
@@ -90,6 +91,7 @@ MAC_CSRS = {
     0x5b: "sram_reader_pcie_host_addrs",
     0x5c: "sram_reader_start",
     0x5d: "sram_reader_level",
+    0x5e: "link_status",
     0x60: "sram_reader_command",
     0x61: "sram_events_enable",
     0x62: "sram_events_status_addr",
@@ -99,7 +101,8 @@ MAC_CSRS = {
     0x66: "sram_events_rx_frames",
     0x67: "sram_events_tx_count",
 }
-MAC_EVENTS_CSRS = 0x60 # First id.
+MAC_EVENTS_CSRS   = 0x60 # First id.
+MAC_OPTIONAL_CSRS = ["link_status"]
 
 # Fields that the driver has as constants: offsets.
 FIELDS = {
@@ -107,9 +110,9 @@ FIELDS = {
     "ptm_requester_status"   : {"valid": 0, "busy": 1},
     "time_generator_control" : {"enable": 0, "read": 1, "write": 2, "sync_enable": 3},
 }
-
-# Speed of the links (Mb/s) by line rate.
-LINK_SPEEDS = {1.25e9: 1000, 3.125e9: 2500, 5.15625e9: 5000, 10.3125e9: 10000}
+MAC_FIELDS = {
+    "link_status" : {"up": 0, "full_duplex": 1, "autoneg": 2, "speed": 16},
+}
 
 # Table ----------------------------------------------------------------------------------------------
 
@@ -123,9 +126,10 @@ def get_csr_addresses(csr_regions):
         for csr in region.obj:
             name = f"{region_name}_{csr.name}"
             addresses[name] = address
-            if name in FIELDS:
+            fields = FIELDS.get(name) or (MAC_FIELDS.get(csr.name) if region_name.startswith("ethmac") else None)
+            if fields:
                 offsets = {field.name: field.offset for field in csr.fields.fields}
-                for field, offset in FIELDS[name].items():
+                for field, offset in fields.items():
                     if offsets.get(field) != offset:
                         raise ValueError(f"{name}: the driver has the field {field} at {offset}.")
             address += (csr.size + region.busword - 1)//region.busword*4
@@ -152,6 +156,8 @@ def get_driver_entries(csr_regions, constants):
                 raise ValueError(f"ETHMAC{n}_{name} is not defined.")
             entries.append((id, int(value)))
         for id, name in MAC_CSRS.items():
+            if name in MAC_OPTIONAL_CSRS and f"ethmac{n}_{name}" not in addresses:
+                continue
             if id < MAC_EVENTS_CSRS or constants.get(f"ETHMAC{n}_EVENTS", 0):
                 entries.append((id, addresses[f"ethmac{n}_{name}"]))
     return entries

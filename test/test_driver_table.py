@@ -23,7 +23,8 @@ from litex.soc.integration.soc import SoCCSRRegion
 
 from litex_wr_nic.gateware import driver_table
 from litex_wr_nic.gateware.driver_table import (BOARD_CSRS, BOARD_NAME, FIELDS, IDENTIFIER_WORDS, MAC,
-    MAC_CONSTANTS, MAC_CSRS, MAC_EVENTS_CSRS, NIC_PCI_DEVICE_ID, get_driver_entries, get_driver_table)
+    MAC_CONSTANTS, MAC_CSRS, MAC_EVENTS_CSRS, MAC_FIELDS, MAC_OPTIONAL_CSRS, NIC_PCI_DEVICE_ID, get_driver_entries,
+    get_driver_table)
 
 KERNEL = os.path.join(os.path.dirname(__file__), "..", "litex_wr_nic", "software", "litex_nic")
 OLDER  = os.path.join(KERNEL, "..", "kernel")
@@ -46,7 +47,10 @@ def test_ids_are_the_same_in_the_driver():
     assert {id: name.upper() for id, (name, _) in params.items()} == MAC_CONSTANTS
     assert {id: name         for id, (name, _) in csrs.items()}   == MAC_CSRS
     for id, (name, flags) in csrs.items():
-        assert ("EVENTS" if id >= MAC_EVENTS_CSRS else "REQUIRED") in flags, name
+        if name in MAC_OPTIONAL_CSRS:
+            assert flags == "0", name
+        else:
+            assert ("EVENTS" if id >= MAC_EVENTS_CSRS else "REQUIRED") in flags, name
     for name, value in [
         ("LITEX_NIC_IDENTIFIER_WORDS",  IDENTIFIER_WORDS),
         ("LITEX_NIC_IDENTIFIER_ADDR",   driver_table.IDENTIFIER_LOCATION*0x800),
@@ -70,6 +74,9 @@ def test_fields_are_the_same_in_the_driver():
         ("time_generator_control", "TIME_CONTROL")]:
         for field, offset in FIELDS[csr].items():
             assert re.search(rf"#define {prefix}_{field.upper()} +\(1 << {offset}\)", main), field
+    for field, offset in MAC_FIELDS["link_status"].items():
+        value = rf"\(s\) +\(\(s\) >> {offset}\)" if field == "speed" else rf" +\(1 << {offset}\)"
+        assert re.search(rf"#define LINK_STATUS_{field.upper()}{value}", main), field
 
 # Parser of the driver -------------------------------------------------------------------------------
 
@@ -160,12 +167,15 @@ def check_board(board, header, constants):
             assert mac[name.lower()] == int(constants.get(f"ETHMAC{n}_{name}", 0)), name
         for id, name in MAC_CSRS.items():
             events = id < MAC_EVENTS_CSRS or mac["events"]
-            assert mac[name] == (csrs[f"ethmac{n}_{name}"] if events else NO_REG), name
+            if name in MAC_OPTIONAL_CSRS:
+                assert mac[name] == csrs.get(f"ethmac{n}_{name}", NO_REG), name
+            else:
+                assert mac[name] == (csrs[f"ethmac{n}_{name}"] if events else NO_REG), name
 
 # Fake images ----------------------------------------------------------------------------------------
 
 class Image:
-    def __init__(self, macs=2, events=1, speed=10000, offset=0, name="board", ptm=False):
+    def __init__(self, macs=2, events=1, speed=10000, offset=0, name="board", ptm=False, link=True):
         self.constants   = {"CONFIG_PLATFORM_NAME": name}
         self.csr_regions = {
             "ethphy0"  : SoCCSRRegion(0x0000 + offset, 32, [CSRStatus(name="status")]),
@@ -182,10 +192,13 @@ class Image:
                 CSRStorage(name="control", fields=[CSRField(name) for name in FIELDS["time_generator_control"]]),
                 CSRStatus(64, name="read_time"), CSRStorage(64, name="write_time"), CSRStorage(32, name="time_inc")])
         for n in range(macs):
-            names = [name for id, name in MAC_CSRS.items() if events or id < MAC_EVENTS_CSRS]
+            names = [name for id, name in MAC_CSRS.items()
+                if (events or id < MAC_EVENTS_CSRS) and name not in MAC_OPTIONAL_CSRS]
             self.csr_regions[f"ethmac{n}"] = SoCCSRRegion(0x8000 + 0x800*n + offset, 32,
                 [CSRStatus(40, name="other")] + [CSRStorage(32*16 if name.endswith(("host_addrs", "_length")) else 1,
-                name=name) for name in names])
+                name=name) for name in names] + ([CSRStatus(name="link_status", fields=[
+                CSRField(name, size=16 if name == "speed" else 1, offset=offset)
+                for name, offset in MAC_FIELDS["link_status"].items()])] if link else []))
             self.constants.update({f"ETHMAC{n}_SLOT_SIZE": 2048, f"ETHMAC{n}_RX_SLOTS": 16, f"ETHMAC{n}_TX_SLOTS": 8,
                 f"ETHMAC{n}_RX_INTERRUPT": 2*n, f"ETHMAC{n}_TX_INTERRUPT": 2*n + 1, f"ETHMAC{n}_LINK_SPEED": speed,
                 f"ETHMAC{n}_RX_RING": 1})
@@ -199,7 +212,7 @@ class Image:
 @needs_gcc
 @pytest.mark.parametrize("image", [
     dict(), dict(macs=1, events=0, speed=1000), dict(macs=4, name="a"*30), dict(offset=0x800, speed=5000),
-    dict(macs=1, ptm=True, name="ab"),
+    dict(macs=1, ptm=True, name="ab"), dict(link=False),
 ], ids=str)
 def test_driver_reads_the_table(parse, image):
     image = Image(**image)
@@ -218,6 +231,10 @@ def test_build_refuses_what_the_driver_does_not_support():
     image = Image(ptm=True)
     image.csr_regions["ptm_requester"].obj[0] = CSRStorage(name="control", fields=[CSRField("trigger"), CSRField("enable")])
     with pytest.raises(ValueError, match="field enable"):
+        image.words()
+    image = Image()
+    image.csr_regions["ethmac1"].obj[-1] = CSRStatus(name="link_status", fields=[CSRField("speed", size=16), CSRField("up")])
+    with pytest.raises(ValueError, match="field up"):
         image.words()
 
 def with_crc(words, start=15):
@@ -251,7 +268,9 @@ def test_driver_refuses_bad_tables(parse):
     assert "error" not in parse([0, *get_driver_table([(0x3f, 1), *entries, (0xff, 3)])])
     for n, (id, value) in enumerate(entries):
         words = [0, *get_driver_table(entries[:n] + entries[n + 1:])]
-        if id in [0x02, *MAC_CONSTANTS, *MAC_CSRS]:
+        if MAC_CSRS.get(id) in MAC_OPTIONAL_CSRS:
+            assert not error(words), hex(id)
+        elif id in [0x02, *MAC_CONSTANTS, *MAC_CSRS]:
             assert error(words), hex(id)
     assert "bad entry"         in error([0, *get_driver_table([(0x50, 0), *entries])])
     assert "too many Ethernet" in error([0, *get_driver_table([(MAC, n) for n in range(5)])])

@@ -30,6 +30,7 @@
 #include <linux/etherdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/ethtool.h>
+#include <linux/workqueue.h>
 #include <linux/dma-mapping.h>
 #include <linux/bitops.h>
 #include <linux/platform_device.h>
@@ -95,6 +96,14 @@ static const uint32_t litex_nic_speeds[] = { LITEX_NIC_SPEEDS };
 #define LITEETH_RX_USECS   10  /* Events: default delay of the RX interrupts (ethtool -C rx-usecs) */
 #define LITEETH_RX_IDLE    64  /* Events: polls without a frame before the pending slots are checked */
 
+/* Link status register (see gateware/nic/link.py) */
+#define LINK_STATUS_UP          (1 << 0)
+#define LINK_STATUS_FULL_DUPLEX (1 << 1)
+#define LINK_STATUS_AUTONEG     (1 << 2)
+#define LINK_STATUS_SPEED(s)    ((s) >> 16) /* Mb/s */
+
+#define LITEETH_LINK_POLL       HZ  /* Time between two reads of the link status */
+
 /* Events: TX status written by the gateware to the host memory */
 struct liteeth_status {
 	__le32 tx_count;        /* Frames sent */
@@ -153,6 +162,9 @@ struct liteeth_device {
 	uint32_t tx_tail_slot;                /* Next slot to complete */
 
 	uint32_t rx_missed;                   /* Last value of the errors register (no free slot) */
+
+	uint32_t link_status;                 /* Last value of the link status register, 0 when stopped */
+	struct delayed_work link_work;        /* Link status polling */
 };
 
 /* Structure to hold the interrupt vector information */
@@ -965,6 +977,51 @@ static void liteeth_drain(struct liteeth_device *liteeth_priv)
 	liteeth_priv->rx_busy  = false;
 }
 
+/* Function to check if the board reports the state of the link of an interface */
+static bool liteeth_has_link_status(struct liteeth_device *liteeth_priv)
+{
+	return liteeth_priv->csrs->link_status_addr != LITEX_NIC_NO_REG;
+}
+
+/* Function to give the state of the link to the network stack */
+static void liteeth_link_update(struct liteeth_device *liteeth_priv)
+{
+	struct net_device *netdev = liteeth_priv->netdev;
+	uint32_t status;
+
+	status = litex_nic_readl(liteeth_priv->litex_nic_dev, liteeth_priv->csrs->link_status_addr);
+	/* Board that left the bus (all ones), or link down: the other fields have no meaning */
+	if (status == 0xffffffff || !(status & LINK_STATUS_UP))
+		status = 0;
+	if (status == liteeth_priv->link_status)
+		return;
+
+	/* Also between two speeds: the link went down since the last read */
+	if (netif_carrier_ok(netdev)) {
+		netif_carrier_off(netdev);
+		if (!status)
+			netdev_info(netdev, "Link is down\n");
+	}
+	WRITE_ONCE(liteeth_priv->link_status, status);
+	if (status) {
+		netif_carrier_on(netdev);
+		netdev_info(netdev, "Link is up, %u Mb/s, %s duplex\n", LINK_STATUS_SPEED(status),
+			(status & LINK_STATUS_FULL_DUPLEX) ? "full" : "half");
+	}
+}
+
+/* Function to poll the state of the link, from the opening of the interface to its stop */
+static void liteeth_link_work(struct work_struct *work)
+{
+	struct liteeth_device *liteeth_priv = container_of(to_delayed_work(work), struct liteeth_device, link_work);
+
+	/* Detached after a fatal PCIe error: the device is not read any more */
+	if (!netif_device_present(liteeth_priv->netdev))
+		return;
+	liteeth_link_update(liteeth_priv);
+	queue_delayed_work(system_power_efficient_wq, &liteeth_priv->link_work, LITEETH_LINK_POLL);
+}
+
 /* Function to open the LiteEth network device */
 static int liteeth_open(struct net_device *netdev)
 {
@@ -1007,10 +1064,16 @@ static int liteeth_open(struct net_device *netdev)
 	liteeth_irq_unmask(liteeth_priv);
 	litex_nic_writel(litex_nic_dev, liteeth_priv->csrs->sram_writer_enable_addr, 1);
 
-	/* Indicate that the carrier is on and start the queue */
-	netif_carrier_on(netdev);
+	/* Start the queue, and indicate that the carrier is on: when the link is up, or always if the board
+	 * doesn't report it */
 	if (liteeth_tx_free(liteeth_priv))
 		netif_start_queue(netdev);
+	if (liteeth_has_link_status(liteeth_priv)) {
+		liteeth_link_update(liteeth_priv);
+		queue_delayed_work(system_power_efficient_wq, &liteeth_priv->link_work, LITEETH_LINK_POLL);
+	} else {
+		netif_carrier_on(netdev);
+	}
 	liteeth_schedule(liteeth_priv);
 
 	return 0;
@@ -1021,6 +1084,10 @@ static int liteeth_stop(struct net_device *netdev)
 {
 	struct liteeth_device *liteeth_priv = netdev_priv(netdev);
 	int i;
+
+	/* Before the carrier is off: the polling can put it on */
+	cancel_delayed_work_sync(&liteeth_priv->link_work);
+	WRITE_ONCE(liteeth_priv->link_status, 0);
 
 	/* Disable NAPI, then the interrupts (the poll can unmask them) */
 	napi_disable(&liteeth_priv->napi);
@@ -1125,10 +1192,38 @@ static int liteeth_set_coalesce(LITEETH_COALESCE_ARGS)
 	return 0;
 }
 
+/* Function to get the speed and the duplex of the link: the ones of the last read, as the carrier */
+static int liteeth_get_link_ksettings(struct net_device *netdev, struct ethtool_link_ksettings *cmd)
+{
+	struct liteeth_device *liteeth_priv = netdev_priv(netdev);
+	uint32_t status = READ_ONCE(liteeth_priv->link_status);
+
+	if (!liteeth_has_link_status(liteeth_priv))
+		return -EOPNOTSUPP;
+
+	cmd->base.port    = PORT_OTHER;
+	cmd->base.speed   = SPEED_UNKNOWN;
+	cmd->base.duplex  = DUPLEX_UNKNOWN;
+	cmd->base.autoneg = AUTONEG_ENABLE;
+	if (status) {
+		cmd->base.speed   = LINK_STATUS_SPEED(status);
+		cmd->base.duplex  = (status & LINK_STATUS_FULL_DUPLEX) ? DUPLEX_FULL : DUPLEX_HALF;
+		cmd->base.autoneg = (status & LINK_STATUS_AUTONEG) ? AUTONEG_ENABLE : AUTONEG_DISABLE;
+	}
+	return 0;
+}
+
+/* Ethtool operations for LiteEth */
+static const struct ethtool_ops liteeth_ethtool_ops = {
+	.get_link                  = ethtool_op_get_link,
+	.get_link_ksettings        = liteeth_get_link_ksettings,
+};
+
 /* Ethtool operations for LiteEth (events) */
 static const struct ethtool_ops liteeth_events_ethtool_ops = {
 	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS | ETHTOOL_COALESCE_RX_MAX_FRAMES,
 	.get_link                  = ethtool_op_get_link,
+	.get_link_ksettings        = liteeth_get_link_ksettings,
 	.get_coalesce              = liteeth_get_coalesce,
 	.set_coalesce              = liteeth_set_coalesce,
 };
@@ -1274,8 +1369,8 @@ static int liteeth_init(struct litex_nic_device *litex_nic_dev, int index)
 	/* Set the network device operations and watchdog timeout */
 	netdev->netdev_ops     = &liteeth_netdev_ops;
 	netdev->watchdog_timeo = 5 * HZ;
-	if (liteeth_priv->events)
-		netdev->ethtool_ops = &liteeth_events_ethtool_ops;
+	netdev->ethtool_ops    = liteeth_priv->events ? &liteeth_events_ethtool_ops : &liteeth_ethtool_ops;
+	INIT_DELAYED_WORK(&liteeth_priv->link_work, liteeth_link_work);
 
 	/* The packets are copied: take them in fragments and compute their checksum in the same pass. This
 	 * also lets the stack segment late (GSO). */
