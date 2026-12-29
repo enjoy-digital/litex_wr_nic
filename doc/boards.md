@@ -9,8 +9,8 @@ clock crossings. Board clock actuators and physical connections differ:
 | `spec_a7_wr_nic.py` | SPEC-A7 / GTP | Main AD5683R ×2, helper AD5683R ×1 | USB UART; SFP0 / J12 |
 | `hyvision_pcie_opt01_revf.py` | XC7K70T / GTX | Main and helper MMCM | J7 UART, pins 37/38; SFP0 / CN1, or `--sfp 1` for CN2 |
 | `tang_mega_138k_pro_wr.py` | GW5AST-138B / LiteEth raw SerDes | Main MS5351 PLL fraction (I2C), helper GW5A PLL phase steps | USB UARTBone/WR console; SFP0, or `--sfp 1` |
-| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini SFP0 and SFP1 |
-| `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes | Ethernet link check only, no WR | UARTBone; SFP0, or `--sfp 1` |
+| `acorn_liteeth_nic.py` | CLE-215+, XC7A200T / GTP | Ethernet only, no WR | Baseboard Mini; `--eth-ports`: `sfp0,sfp1` (default) |
+| `tang_mega_138k_pro_liteeth_nic.py` | GW5AST-138B / LiteEth raw SerDes, RGMII | Ethernet link check, or PCIe NIC (`--with-pcie`), no WR | UARTBone; `--eth-ports`: `sfp0` (default), `sfp1`, `rj45`, several with PCIe |
 | `spec_a7_liteeth_nic.py` | SPEC-A7 / GTP | Ethernet only, no WR | SFP0 / J12 |
 | `spec_a7_bringup.py` | SPEC-A7 XC7A35T / optional GTP | Bring-up SoC, no WR | USB UART; optional Ethernet on `--eth-sfp 0` (J12) or `1` |
 
@@ -71,7 +71,7 @@ profile to check the full NIC build. See [PLL capture](wr_loop_response.md).
 For normal firmware with persistent storage, build through the board target:
 
 ```sh
-python3 acorn_wr_nic.py --build --skip-software-headers --output-dir build/acorn
+python3 acorn_wr_nic.py --build --output-dir build/acorn
 python3 spec_a7_wr_nic.py --build --skip-software-headers --output-dir build/spec
 python3 hyvision_pcie_opt01_revf.py --build --skip-software-headers --output-dir build/hyvision
 ```
@@ -125,13 +125,141 @@ Acorn SFP EEPROM routing still requires the baseboard jumper/physical checks
 in [the bench guide](wr_usb_bench.md); a WR link alone does not verify module
 identification or a calibration database match.
 
+## Ethernet ports of the Acorn LiteEth NIC
+
+`acorn_liteeth_nic.py` takes two options (`litex_wr_nic/eth_ports.py`):
+
+- `--eth-ports`: the connectors to use, comma-separated, one NIC interface each
+  in this order (`ethmac0`, `ethmac1`...): `sfp0`, `sfp1` or `sfp0,sfp1` (default).
+- `--sfp-phy`: the line standard of the SFP cages, `1000basex` (default),
+  `2500basex` or `5gbaser`. Both cages run at the same rate: they share the GTP Ethernet PLL.
+
+At 1000BASE-X and 2500BASE-X, a PHY is reset when its link stays down for 2 s: after a power cycle of the link
+partner, a restart of the autonegotiation was not enough to get the link back.
+With `1000basex`, a copper SFP module that uses SGMII also works at 10 and 100 Mb/s, full duplex only: the PHY
+detects SGMII and follows the speed of the module (`ethphyN_pcs_status`: bit 0 link, bit 1 SGMII, bits 26-27 speed:
+0: 10, 1: 100, 2: 1000 Mb/s). A module that only does 1000BASE-X towards the board stays at 1000 Mb/s. Linux
+shows the speed ([link state](nic_driver.md#link-state)). Needs LiteEth with the SGMII 10/100 fixes. Tested between two Acorns (DAC on
+SFP0, a bench image where one of them announces the speed as an SGMII module does), TCP each way: 941, 94 and
+9.1-9.3 Mb/s, frames of all sizes both ways without loss (333000 at 100 Mb/s each way, 22600 at 10 Mb/s). **Not tested with
+an SGMII module on the Acorn**: the two copper modules of the bench (10Gtek ASF-GE-T) use 1000BASE-X (941 Mb/s each way).
+Set to SGMII over I2C, one of them works at 10, 100 and 1000 Mb/s in the
+[Tang](tang_mega_138k_pro.md#sfp-modules). In a PCIe slot, the modules did not answer on the Acorn's `sfp_i2c` pins,
+which are on the SMBus of the host's slots there.
+
+With `1000basex`, a port also links with a partner that does not negotiate (a switch port at a fixed 1 Gb/s): after
+200 ms with only idles, at 1000 Mb/s full duplex. Linux then shows the autonegotiation as off. Such a partner
+does not say whether it receives the board. Needs a LiteEth whose PCS has `autoneg_bypass_time`; with an older one,
+the image builds without it. Tested with a DAC to a port of an UniFi US-16-XG switch at "Fixed 1 Gbps": link in
+0.2 s, 941 Mb/s each way. A copper module
+on one of its RJ45 ports negotiates as before (941 Mb/s each way with a Tang at 10 Gb/s on the same switch).
+
+`eth_phy_status` shows whether the reference PLL, the shared QPLL and the GTPs
+completed their initialization.
+
+2500BASE-X (`A7_2500BASEX32`, `litex_wr_nic/gateware/a7_2500basex.py`) uses the
+GTP's 4-byte interface: 78.125 MHz user clock, 8b/10b in fabric on four
+code-groups per clock and LiteEth's 32-bit PCS (`litex_wr_nic/gateware/basex32.py`).
+LiteEth's `A7_2500BASEX` (8-bit PCS at 312.5 MHz) missed timing on the Acorn. Two
+clocks per direction at the GTP fill its clock region with the PCIe GTP, so the
+second SFP PHY takes its TX clocks from the first. A reset of the first PHY so interrupts the second one: it is
+not reset for a link that stays down while the second port has a link, and `ethphy0_reset` acts on both ports.
+Tested with `--eth-ports sfp1,sfp0` and no cable in SFP1: the reset counter of the first port does not move while the
+second one has its link, and the link comes back after a cut.
+
+Measured between two Acorns (Baseboard Mini, SFP0 to SFP0 over a passive DAC cable, `litex_nic`, Linux 6.8): TCP
+2.35 Gb/s one way, 2.16 Gb/s each way at the same time (60 s, no interface error, 6 of 42 million
+frames dropped), 1 GB identical each way.
+Timing met with WNS +0.206 ns.
+
+5GBASE-R (`A7_5GBASER`, `litex_wr_nic/gateware/a7_5gbaser.py`) wraps LiteEth's
+`A7_GTP_5G_BASER`: 64b/66b PCS, 64-bit datapath at 161.13 MHz (the MAC's width,
+no converter). It is the fastest standard of the GTP (6.6 Gb/s at most).
+
+- The preamble/CRC/padding stages of the MAC run in sys (64-bit at 125 MHz,
+  8 Gb/s): at 161.13 MHz the CRC checker missed timing by 1 ns.
+- The QPLL VCO (2.578125 GHz, 16.5 x 156.25 MHz) needs a 171.875 MHz reference,
+  which the Ethernet fabric PLL makes from the 200 MHz clock.
+- Each PHY has one MMCM per direction. As at 2500BASE-X, the second SFP PHY takes
+  its TX clocks from the first: the clock region of the GTP then uses all of its
+  12 clocks.
+- Only the first PHY resets the shared QPLL and the second follows its reset:
+  `ethphy0_reset` resets both SFP ports, `ethphy1_reset` only SFP1. There is no
+  link-down reset: the PCS restarts its RX side when it cannot reach block lock.
+- `ethphyN_control`, `ethphyN_status` and `ethphyN_rx_prbs_errors` control
+  loopbacks and PRBS31. In near-end PMA loopback, TX and RX polarities that differ
+  invert the data (block lock, but PRBS31 errors): set `sfp_polarity.rx` to 0 for
+  the test, then back to 1 for a cable.
+- Media: passive DAC cables or multirate modules. 10G SFP+ optics with a
+  fixed-rate CDR do not pass 5.15625 Gb/s, and there is no SFP rate-select control.
+- The PCIe Gen2 x1 link, shared by both ports, bounds the throughput of the host.
+- Needs three LiteEth fixes which are not upstream yet: the XGMII transmitter (without it, queued frames of
+  different lengths get lost), the receive packet FIFO of the MAC (it holds 4 frames, whatever their size: with
+  TCP both ways, about 10 % of the received frames were dropped, counted in `ethmacN_rx_datapath_drops`) and the
+  GTP DRP register 0x011 kept across RX resets (without it, a receiver can stay unusable after a driver reload).
+
+Measured between two Acorns (Baseboard Mini, SFP0 to SFP0 over a passive DAC cable, `litex_nic`, Linux 6.8): TCP
+3.32 Gb/s one way (the limit of the PCIe link), 2.5 Gb/s each way at the same time (60 s, no interface error; 0.35 % of
+the frames dropped because the RX ring was full), 1 GB identical each way. Timing met with WNS +0.227 ns. This cable
+damages about 1 frame in 10 million at line rate, also seen as PRBS31 errors, and none in the loopbacks inside the
+boards.
+
+`--with-traffic-tester` (5GBASE-R) adds a frame generator and checker to the PHYs, for tests at line rate
+without the host: see [Ethernet traffic tester](eth_traffic_tester.md).
+
+### Acorn flash updates over PCIe
+
+`acorn_liteeth_nic.py --with-spi-flash` adds an SPI flash master (LiteSPI, CSRs
+only, clock through STARTUPE2), the ICAPE2 CSRs and a delayed reload from the
+flash to the NIC image. `tools/acorn_flash.py` then updates the flash from the PCIe
+host, without a JTAG cable (`tools/spi_flash.py` must be next to it; root, the
+NIC driver can stay loaded except for `--reload`):
+
+```sh
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv # Contents, boot status.
+python3 tools/acorn_flash.py --pcie 0000:05:00.0 --csr-csv <running image>/csr.csv \
+    --bin <new image>/gateware/sqrl_acorn_operational.bin --reload
+```
+
+The flash holds two images, which every build produces:
+
+| Offset | File | Role |
+| --- | --- | --- |
+| 0x000000 | `sqrl_acorn_fallback.bin` | Started first, jumps to the operational image; runs itself when that one does not configure (CRC error, 2 s watchdog) |
+| 0x400000 | `sqrl_acorn_operational.bin` | The image that updates replace |
+
+An update only writes the operational image, so an interrupted one leaves a board
+that still starts with flash access. An image that configures but does not work on
+PCIe is not detected and needs JTAG. The tool checks files and flash contents with
+the bitstream's own CRC and refuses files built for another FPGA, for the other
+place or without `--with-spi-flash` (marked with USR_ACCESS), and an update
+without a complete fallback image at 0. It writes nothing to a device that is not an
+Acorn NIC, and Ctrl+C or a lost terminal do not stop the write of the fallback image. After `--reload` it reads the boot status
+and fails when the fallback image runs. The fallback image loads in x1 after the
+watchdog: after a cold boot it may appear on PCIe only after a rescan.
+
+To install both images the first time, either `--build --flash --with-spi-flash`
+over JTAG, or, from an image with the option loaded in RAM (`--load`), the tool
+with `--fallback <image>/gateware/sqrl_acorn_fallback.bin` as well (`--dump`
+saves the previous contents first). While the fallback image is written the flash
+has no boot image: do not power cycle, and rerun the command if it fails.
+
+Tested on a CLE-215+ on the Baseboard Mini, with the two 5GBASE-R ports: first
+installation over PCIe from an image in RAM, 6 reloads, then two damaged operational
+images. With an erased 64 KB block the fallback image was back on PCIe 5 s after the
+reload (CRC error), with a blank header after 6 s (watchdog); the operational image
+was then written again over PCIe from the fallback image. After a power off of the
+host, the operational image started from the flash and the host found it at boot,
+without a rescan. Not tested: a cold boot with a damaged operational image.
+
 ## Ethernet and bring-up builds
 
 These designs do not include WR firmware or the WR console:
 
 ```sh
-python3 acorn_liteeth_nic.py --build --skip-software-headers --output-dir build/acorn-liteeth
+python3 acorn_liteeth_nic.py --build --output-dir build/acorn-liteeth
 python3 tang_mega_138k_pro_liteeth_nic.py --build --output-dir build/tang-liteeth
+python3 tang_mega_138k_pro_liteeth_nic.py --build --with-pcie --eth-ports sfp0,sfp1 --with-spi-flash --pcie-serdes-csr <x4.csr> --output-dir build/tang-pcie-nic
 python3 spec_a7_liteeth_nic.py --build --skip-software-headers --output-dir build/spec-liteeth
 python3 spec_a7_bringup.py --build --output-dir build/spec-bringup
 python3 spec_a7_bringup.py --build --with-hyperram --with-etherbone --output-dir build/spec-bringup-etherbone
@@ -139,9 +267,14 @@ python3 spec_a7_bringup.py --build --with-hyperram --with-etherbone --output-dir
 
 The Tang link check reports PHY, PCS and link-partner status and the SerDes
 clock frequencies over UARTBone; see the
-[Tang guide](tang_mega_138k_pro.md#pll-a-or-pll-b).
-Without a PCIe host, `acorn_liteeth_nic.py` reports both PCS links in
-`eth_link_status` (bits 0/1 for SFP0/SFP1) over JTAGBone.
+[Tang guide](tang_mega_138k_pro.md#pll-a-or-pll-b). With `--with-pcie` the same script builds a
+PCIe NIC on the SFP cages or the RJ45 port; see the [Tang guide](tang_mega_138k_pro.md#pcie-nic).
+The Acorn images and the Tang NIC use the `litex_nic` driver, not tested with White Rabbit yet, the
+other ones `litepcie`: see [Linux drivers of the PCIe NIC](nic_driver.md).
+Without a PCIe host, `acorn_liteeth_nic.py` reports the PCS links in
+`eth_link_status` (one bit per `--eth-ports` port, SFP0/SFP1 by default; link up
+is autonegotiation complete at 1000BASE-X/2500BASE-X, block lock without high
+BER at 5GBASE-R) over JTAGBone.
 On Acorn, `acorn_wr_nic.py --sfp 1` moves the WR link to SFP1; the baseboard
 has a single SFP I2C bus, which the WR core keeps using. Against the Tang
 on SFP1 with both cages populated, the WR core read the module and the link
