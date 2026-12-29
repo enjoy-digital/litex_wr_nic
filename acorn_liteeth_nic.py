@@ -9,6 +9,7 @@
 
 import argparse
 import os
+from inspect import signature
 
 from migen import *
 from migen.genlib.cdc import MultiReg
@@ -32,6 +33,7 @@ from litepcie.phy.s7pciephy import S7PCIEPHY
 
 from liteeth.phy.a7_gtp       import QPLLSettings, QPLL
 from liteeth.phy.a7_1000basex import A7_1000BASEX
+from liteeth.phy.serial.basex.pcs import PCS
 
 from litex_wr_nic.gateware.qpll import SharedQPLL
 from litex_wr_nic.gateware.a7_2500basex import A7_2500BASEX32
@@ -236,6 +238,9 @@ class BaseSoC(LiteXWRNICSoC):
                 # Reset the PHY when the link stays down 2 s: after the link partner power-cycled, a
                 # link stayed down until a PHY reset (autonegotiation restarts did not recover it).
                 phy_kwargs["link_down_reset_time"] = 2.0
+            if sfp_phy == "1000basex" and "autoneg_bypass_time" in signature(PCS).parameters:
+                # Link with a partner that doesn't negotiate (switch port with a fixed speed).
+                phy_kwargs["pcs_kwargs"] = dict(autoneg_bypass_time=200e-3)
             # 2500BASE-X/5GBASE-R: TX clocks from the first SFP's PHY (clock region budget, see
             # A7_2500BASEX32/A7_5GBASER).
             if n and sfp_phy in ["2500basex", "5gbaser"]:

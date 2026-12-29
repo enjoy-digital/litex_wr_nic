@@ -37,7 +37,10 @@ def get_link_signals(phy):
     # 1000BASE-X/SGMII: speed and duplex of the SGMII partner, which are fixed at 1000BASE-X.
     if linerate == 1.25e9 and hasattr(phy, "pcs"):
         pcs = phy.pcs
-        return phy.link_up, pcs.tx.sgmii_speed, ~pcs.is_sgmii | pcs.lp_abi.o[12], 1
+        # Autonegotiation, except with a partner that doesn't negotiate.
+        bypass = getattr(pcs, "autoneg_bypass", None)
+        autoneg = 1 if bypass is None else ~bypass
+        return phy.link_up, pcs.tx.sgmii_speed, ~pcs.is_sgmii | pcs.lp_abi.o[12], autoneg
     # 2500BASE-X, 5GBASE-R, 10GBASE-R: the BASE-R ones have no autonegotiation.
     return phy.link_up, LINK_SPEEDS[linerate], 1, int(linerate == 3.125e9)
 
@@ -59,7 +62,9 @@ class LiteEthLinkStatus(LiteXModule):
         # # #
 
         fixed_speed = isinstance(speed, int)
-        signals     = Cat(up, full_duplex) if fixed_speed else Cat(up, full_duplex, speed)
+        signals     = Cat(up, full_duplex, Constant(autoneg, 1) if isinstance(autoneg, int) else autoneg)
+        if not fixed_speed:
+            signals = Cat(signals, speed)
         synced      = Signal(len(signals))
         synced_d    = Signal(len(signals))
         stable      = Signal(len(signals))
@@ -72,12 +77,12 @@ class LiteEthLinkStatus(LiteXModule):
         self.comb += [
             fields.up.eq(stable[0]),
             fields.full_duplex.eq(stable[1]),
-            fields.autoneg.eq(autoneg),
+            fields.autoneg.eq(stable[2]),
         ]
         if fixed_speed:
             self.comb += fields.speed.eq(speed)
         else:
-            self.comb += Case(stable[2:4], {
+            self.comb += Case(stable[3:5], {
                 0b00      : fields.speed.eq(10),
                 0b01      : fields.speed.eq(100),
                 "default" : fields.speed.eq(1000),

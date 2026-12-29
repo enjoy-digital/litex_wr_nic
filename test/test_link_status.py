@@ -55,6 +55,16 @@ def test_1000basex_sgmii(sgmii, code, duplex, speed, full_duplex):
     writes = [(link_up, 1), (is_sgmii, sgmii), (sgmii_speed, code), (lp_abi, duplex << 12)]
     assert read_link(phy, writes) == dict(up=1, full_duplex=full_duplex, autoneg=1, speed=speed)
 
+@pytest.mark.parametrize("bypass", [0, 1])
+def test_1000basex_autoneg_bypass(bypass):
+    """Link with a partner that doesn't negotiate: 1000 Mb/s full duplex without autonegotiation."""
+    link_up, autoneg_bypass = Signal(), Signal()
+    phy = SimpleNamespace(link_up=link_up, linerate=1.25e9, pcs=SimpleNamespace(is_sgmii=Signal(),
+        tx=SimpleNamespace(sgmii_speed=Signal(2, reset=0b10)), lp_abi=SimpleNamespace(o=Signal(16)),
+        autoneg_bypass=autoneg_bypass))
+    writes = [(link_up, 1), (autoneg_bypass, bypass)]
+    assert read_link(phy, writes) == dict(up=1, full_duplex=1, autoneg=1 - bypass, speed=1000)
+
 def test_pcs_of_liteeth_has_the_signals():
     pcs = PCS(eth_tx_clk_freq=125e6)
     up, speed, _, _ = get_link_signals(SimpleNamespace(link_up=pcs.link_up, linerate=1.25e9, pcs=pcs))

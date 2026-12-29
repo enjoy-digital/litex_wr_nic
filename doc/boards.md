@@ -147,8 +147,13 @@ Set to SGMII over I2C, one of them works at 10, 100 and 1000 Mb/s in the
 [Tang](tang_mega_138k_pro.md#sfp-modules). In a PCIe slot, the modules did not answer on the Acorn's `sfp_i2c` pins,
 which are on the SMBus of the host's slots there.
 
-The link partner has to negotiate (Clause 37): a DAC to a port of an UniFi US-16-XG switch at "Fixed 1 Gbps" has no
-link. A copper module to one of its RJ45 ports works (941 Mb/s each way with a Tang at 10 Gb/s on the same switch).
+With `1000basex`, a port also links with a partner that does not negotiate (a switch port at a fixed 1 Gb/s): after
+200 ms with only idles, at 1000 Mb/s full duplex. Linux then shows the autonegotiation as off. Such a partner
+does not say whether it receives the board. Needs a LiteEth whose PCS has `autoneg_bypass_time`; with an older one,
+the image builds without it. Tested with a DAC to a port of an UniFi US-16-XG switch at "Fixed 1 Gbps": link in
+0.2 s, 941 Mb/s each way. A copper module
+on one of its RJ45 ports negotiates as before (941 Mb/s each way with a Tang at 10 Gb/s on the same switch).
+
 `eth_phy_status` shows whether the reference PLL, the shared QPLL and the GTPs
 completed their initialization.
 

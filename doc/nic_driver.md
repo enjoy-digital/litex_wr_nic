@@ -91,7 +91,7 @@ The driver reads them every second while the interface is up, in one register pe
 | --- | --- |
 | Bit 0      | Link up. |
 | Bit 1      | Full duplex, as the link partner says. The MAC has no half duplex: with a half duplex partner, frames are lost. |
-| Bit 2      | Autonegotiation. |
+| Bit 2      | Autonegotiation. 0 when the link has none, or with a 1000BASE-X partner that does not negotiate. |
 | Bits 31-16 | Speed in Mb/s, only valid with the link up. |
 
 - A link that goes down and up again at the same speed between two reads is not seen.
