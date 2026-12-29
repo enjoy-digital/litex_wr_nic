@@ -84,6 +84,7 @@ from litex_wr_nic.gateware.soc import LiteXWRNICSoC
 from litex_wr_nic.gateware.eth_traffic import (add_traffic_tester, add_traffic_tester_argument,
     check_traffic_tester)
 from litex_wr_nic.gateware.fpga_reload import FPGAReload
+from litex_wr_nic.gateware.spiflash import SPIFlashPHYRegister
 from litex_wr_nic.gateware.wb_register import WishboneRegister
 from litex_wr_nic.gateware.gw5_pcie_serdes import GW5APCIEPHYQ1
 from litex_wr_nic.gateware.gw5_pcie_pipelining import add_crossbar_pipelining, add_pcie_pipelining
@@ -379,7 +380,8 @@ class BaseSoC(LiteXWRNICSoC):
             self.spiflash_phy = LiteSPIPHY(spiflash_pads, W25Q128JV(Codes.READ_1_1_1),
                 device=platform.device, default_divisor=max(4, math.ceil(sys_clk_freq/(2*7.5e6)) - 1),
                 rate="1:1")
-            self.spiflash_mmap = LiteSPI(self.spiflash_phy, mmap_endianness="big",
+            self.spiflash_phy_register = SPIFlashPHYRegister(self.spiflash_phy) # Timing.
+            self.spiflash_mmap = LiteSPI(self.spiflash_phy_register, mmap_endianness="big",
                 with_master=True, with_mmap_write="csr")
             self.spiflash_register = WishboneRegister(self.spiflash_mmap.bus)
             self.bus.add_slave("spiflash", self.spiflash_register.master,
