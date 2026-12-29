@@ -70,12 +70,13 @@ all but one of the hosts, e.g. `ip link set dev litexnic0 address 02:00:00:00:00
 After an image change, `./rescan.py` (in `litex_wr_nic/software`) removes the boards of both drivers from the
 PCIe bus, finds them again and loads the driver (`--driver litepcie` for the other one).
 
-**Known problem on the Acorn:** the driver resets the SoC when it starts. LiteX's
-`ClockDomainCrossing(with_common_rst=True)`, used by LitePCIe's PHY, can then send old words again: with earlier
-images, about 1 driver reload in 6 under traffic ended with a fatal malformed TLP, after which the driver stops
-the interfaces. The LiteX fix is not upstream yet (60 reloads out of 60 worked with it). Without it, stop the
-traffic before a driver reload. To recover, run `./rescan.py`: it unloads the driver, removes the board from the
-bus and finds it again.
+**LiteX fix recommended on the Acorn:** the driver resets the SoC when it starts. LiteX's
+`ClockDomainCrossing(with_common_rst=True)`, used by LitePCIe's PHY, can then send old words again. With earlier
+drivers and images, about 1 driver reload in 6 under traffic ended with a fatal malformed TLP. With `litex_nic` and
+its [datapath](nic_datapath.md) this was not seen: 180 reloads out of 180 under UDP traffic both ways, without the
+LiteX fix as with it (two Acorns at 5GBASE-R). The fix is not upstream yet. If such an error happens, the driver
+stops the interfaces; to recover, run `./rescan.py`: it unloads the driver, removes the board from the bus and
+finds it again.
 
 ### Driver table
 
