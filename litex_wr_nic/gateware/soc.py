@@ -23,11 +23,17 @@ from litex.soc.integration.soc_core import *
 from litescope import LiteScopeAnalyzer
 
 from litepcie.frontend.ptm  import PTMCapabilities, PTMRequester
+from litepcie.phy.s7pciephy import S7PCIEPHY
 
 from litex_wr_nic.gateware.nic import sram
 sys.modules["liteeth.mac.sram"] = sram #  Replace Liteeth SRAM with our custom implementation.
 from litex_wr_nic.gateware.nic.dma import LitePCIe2WishboneDMA
+from litex_wr_nic.gateware.nic.mac import LiteEthPCIeMAC
+from litex_wr_nic.gateware.wb_register import (CSRInterconnectRegister, PipelinedWishbone2CSR,
+    replace_logic)
 
+from litex_wr_nic.gateware.driver_table import (LINK_SPEEDS, NIC_PCI_DEVICE_ID, reserve_driver_table,
+    set_driver_table)
 from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 
 # LiteX WR NIC SoC ---------------------------------------------------------------------------------
@@ -35,7 +41,7 @@ from litex_wr_nic.gateware.wr_core import WhiteRabbitCore, add_white_rabbit
 class LiteXWRNICSoC(SoCMini):
     csr_map = {
         # Common (0-7).
-        "identifier_mem"          : 1,
+        "identifier_mem"          : 1, # The litex_nic driver reads its table there (see driver_table.py).
         "ctrl"                    : 2,
         "leds"                    : 3,
         "clk_measurement"         : 4,
@@ -72,7 +78,36 @@ class LiteXWRNICSoC(SoCMini):
         "csr"      : 0x0000_0000,
         "ethmac0"  : 0x0002_0000,
         "ethmac1"  : 0x0004_0000,
+        "ethmac2"  : 0x0006_0000,
     }
+    # Register the CSR accesses in both directions (slow fabrics, 2 more cycles per access): each CSR
+    # bank has its own copy of the bus, and the read data does not go straight to the bus masters.
+    with_csr_register = False
+
+    # Add CSR Bridge -------------------------------------------------------------------------------
+    def add_csr_bridge(self, name="csr", origin=None, with_register=False):
+        SoCMini.add_csr_bridge(self, name=name, origin=origin,
+            with_register=with_register or self.with_csr_register)
+        if self.with_csr_register:
+            bridge = getattr(self, f"{name}_bridge")
+            replace_logic(bridge, PipelinedWishbone2CSR(bridge.wishbone, bridge.csr))
+
+    def _finalize_csr(self):
+        SoCMini._finalize_csr(self)
+        if self.with_csr_register:
+            replace_logic(self.csr_interconnect, CSRInterconnectRegister(
+                masters = list(self.csr.masters.values()),
+                slaves  = self.csr_bankarray.get_buses()))
+
+    # Driver Table ---------------------------------------------------------------------------------
+    with_driver_table = False
+
+    def finalize(self):
+        if self.finalized:
+            return
+        SoCMini.finalize(self)
+        if self.with_driver_table:
+            set_driver_table(self)
 
     # Add White Rabbit Core ------------------------------------------------------------------------
     def add_wr_core(self, *args, **kwargs):
@@ -93,7 +128,44 @@ class LiteXWRNICSoC(SoCMini):
 
     # Add PCIe NIC ---------------------------------------------------------------------------------
 
-    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True):
+    def add_pcie_nic(self, pcie_phy=None, eth_phys=[], eth_ntxslots=4, eth_nrxslots=4, with_timing_constraints=True,
+        driver="litepcie", with_ptm=True, with_rx_header=False, with_events=False, max_pending_requests=4, msi_type="msi"):
+        """PCIe NIC: LitePCIe core, one Ethernet MAC and PCIe DMA per PHY.
+
+        - ``driver``: Linux driver of the board. ``litepcie`` (software/kernel) is built with the headers of
+          the image; ``litex_nic`` (software/litex_nic) runs on all the boards made for it: it has its own
+          PCI ID and reads the registers in the image (see driver_table.py). Its boards have the ring
+          datapath (nic/ring_sram.py), the ones of ``litepcie`` keep the serial one (nic/sram.py).
+
+        Only with ``litex_nic``:
+
+        - ``with_rx_header``: write a header with the frame length before the RX frames in the host
+          buffers (ETHMACn_RX_HEADER constant, see LiteEthMACSRAMWriter).
+        - ``with_events``: interrupts on request and TX status in the host memory (ETHMACn_EVENTS
+          constant, see LiteEthMACEvents). Off until the driver enables it.
+
+        - ``max_pending_requests``: outstanding PCIe reads, shared by the ports.
+        - ``msi_type``: of LitePCIe, the PHY has to be configured for the same one.
+
+        ``with_ptm`` is for both: the PHYs without PTM support (Gowin) disable it."""
+        if driver not in ["litepcie", "litex_nic"]:
+            raise ValueError(f"Unsupported driver: {driver}")
+        if driver == "litepcie" and (with_rx_header or with_events):
+            raise ValueError("The RX header and the events need the litex_nic driver.")
+        if driver == "litex_nic":
+            # The SRAM slot logic (pending slots/clear) and the driver are 32-bit: 32 slots at most.
+            for slots in [eth_ntxslots, eth_nrxslots]:
+                if not (1 <= slots <= 32):
+                    raise ValueError(f"Ethernet slots: {slots} not supported (1 to 32 per direction).")
+            # The packet SRAMs are 64-bit, and a RX slot is only reported after its last write request with
+            # 2 PHY words or more per request (see LiteEthMACSRAMWriter).
+            if pcie_phy.data_width != 64:
+                raise ValueError(f"PCIe PHY data width: {pcie_phy.data_width}-bit not supported (64-bit).")
+            if isinstance(pcie_phy, S7PCIEPHY): # The Tang's target sets it in its SerDes configuration.
+                pcie_phy.update_config({"Device_ID": f"{NIC_PCI_DEVICE_ID:04X}"})
+            reserve_driver_table(self)
+            self.with_driver_table = True
+
         # PCIe MSIs.
         # ----------
         pcie_msis = {}
@@ -107,13 +179,14 @@ class LiteXWRNICSoC(SoCMini):
         # ----------
         self.add_pcie(name="pcie", phy=pcie_phy,
             ndmas                = len(eth_phys),
-            max_pending_requests = 4,
+            max_pending_requests = max_pending_requests,
             data_width           = 64,
             with_dma_buffering   = False,
             with_dma_loopback    = False,
             with_dma_table       = False,
-            with_ptm             = True,
+            with_ptm             = with_ptm,
             with_msi             = True,
+            msi_type             = msi_type,
             msis                 = pcie_msis,
         )
 
@@ -128,6 +201,26 @@ class LiteXWRNICSoC(SoCMini):
             eth_phy_cd  = "eth"
             if len(eth_phys) > 1:
                 eth_phy_cd = f"ethphy{n}_eth"
+            if driver == "litex_nic":
+                self.add_ethernet_pcie_mac(
+                    name           = ethmac_name,
+                    phy            = eth_phy,
+                    phy_cd         = eth_phy_cd,
+                    ntxslots       = eth_ntxslots,
+                    nrxslots       = eth_nrxslots,
+                    with_rx_header = with_rx_header,
+                    with_events    = with_events,
+                    with_timing_constraints = with_timing_constraints,
+                )
+                ethmac = self.get_module(ethmac_name)
+                self.comb += [
+                    # Ethernet <-> PCIe.
+                    *ethmac.interface.connect_dma(pcie_dma),
+                    # MSIs.
+                    self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.rx_irq),
+                    self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.tx_irq),
+                ]
+                continue
             self.add_ethernet(
                 name       = ethmac_name,
                 phy        = eth_phy,
@@ -191,6 +284,40 @@ class LiteXWRNICSoC(SoCMini):
                 self.msis[f"{ethmac_name}_rx"].eq(ethmac.interface.sram.writer.pcie_irq),
                 self.msis[f"{ethmac_name}_tx"].eq(ethmac.interface.sram.reader.pcie_irq),
             ]
+
+    # Add Ethernet MAC (PCIe) ----------------------------------------------------------------------
+
+    def add_ethernet_pcie_mac(self, name, phy, phy_cd, ntxslots, nrxslots, with_rx_header=False,
+        with_events=False, with_timing_constraints=True):
+        """64-bit MAC with its SRAMs only reached by the PCIe DMAs: no SoC bus slaves.
+
+        For the PHYs whose clock is too fast for them (mac_sys_datapath), the preamble/CRC/padding
+        stages are in sys: only the CDCs and the packet FIFOs run at the PHY clocks."""
+        self.check_if_exists(name)
+        ethmac = LiteEthPCIeMAC(
+            phy               = phy,
+            nrxslots          = nrxslots,
+            ntxslots          = ntxslots,
+            with_sys_datapath = getattr(phy, "mac_sys_datapath", False),
+            with_rx_header    = with_rx_header,
+            with_events       = with_events,
+            sys_clk_freq      = self.sys_clk_freq,
+        )
+        ethmac = ClockDomainsRenamer({
+            "eth_tx": phy_cd + "_tx",
+            "eth_rx": phy_cd + "_rx"})(ethmac)
+        self.add_module(name=name, module=ethmac)
+        self.add_constant(f"{name}_LINK_SPEED", LINK_SPEEDS[getattr(phy, "linerate", 1.25e9)])
+        self.bus.add_region(name, SoCRegion(
+            origin = self.mem_map.get(name, None),
+            size   = (nrxslots + ntxslots)*ethmac.slot_size.constant,
+            linker = True,
+            cached = False,
+        ))
+        if self.irq.enabled:
+            self.irq.add(name, use_loc_if_exists=True)
+        if with_timing_constraints:
+            self.add_ethernet_timing_constraints(phy)
 
     # Add PCIe PTM ---------------------------------------------------------------------------------
 
