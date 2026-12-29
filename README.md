@@ -254,12 +254,15 @@ HyVision still requires the corresponding hardware checks.
 When rebooting the Host PC, the board should also be enumerated and seen with `lspci` with PTM
 capabilities.
 
-The PCIe NIC driver can then be loaded:
+The PCIe NIC driver can then be loaded, `litepcie` for SPEC-A7 and HyVision:
 ```sh
-cd software/driver
+cd litex_wr_nic/software/kernel
 make clean all
-sudo init.sh
+sudo ./init.sh
 ```
+
+The Acorn uses `litex_nic`, in `litex_wr_nic/software/litex_nic` (same commands). This driver has **not been
+tested** with White Rabbit yet: see [Linux drivers of the PCIe NIC](doc/nic_driver.md).
 
 The board can then be used as a Linux NIC and tested with tools like iperf3 ex:
 
