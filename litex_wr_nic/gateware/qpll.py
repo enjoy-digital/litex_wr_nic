@@ -11,10 +11,30 @@ from litex.gen import *
 
 from liteeth.phy.a7_gtp import QPLLSettings, QPLL
 
+# Ethernet QPLL Dividers ---------------------------------------------------------------------------
+
+# VCO frequency per line rate: the GTP TX/RX output divider then gives the line rate (VCO*2/div):
+# /4 at 1.25 Gb/s, /2 at 3.125 Gb/s, /1 at 5.15625 Gb/s.
+ETH_QPLL_VCO_FREQS = {
+    1.25e9    : 2.5e9,
+    3.125e9   : 3.125e9,
+    5.15625e9 : 2.578125e9,
+}
+
+# (Reference, line rate): (fbdiv, fbdiv_45), VCO = reference*fbdiv*fbdiv_45 (refclk_div = 1).
+ETH_QPLL_DIVIDERS = {
+    (125e6,     1.25e9)    : (4, 5),
+    (156.25e6,  1.25e9)    : (4, 4),
+    (125e6,     3.125e9)   : (5, 5),
+    (156.25e6,  3.125e9)   : (5, 4),
+    (171.875e6, 5.15625e9) : (3, 5), # 16.5 x 156.25 MHz: no integer divider from 156.25 MHz.
+}
+
 # Shared QPLL --------------------------------------------------------------------------------------
 
 class SharedQPLL(LiteXModule):
-    def __init__(self, platform, with_pcie=False, with_eth=False, eth_refclk_freq=125e6, eth_refclk_from_pll=True):
+    def __init__(self, platform, with_pcie=False, with_eth=False, eth_refclk_freq=125e6, eth_refclk_from_pll=True,
+        eth_linerate=1.25e9):
         self.platform = platform
         self.uses_gtgrefclk = False
 
@@ -27,6 +47,7 @@ class SharedQPLL(LiteXModule):
         )
 
         # Ethernet QPLL Settings.
+        eth_fbdiv, eth_fbdiv_45 = self.get_eth_dividers(eth_refclk_freq, eth_linerate)
         if eth_refclk_from_pll:
             eth_refclksel = 0b111
             self.uses_gtgrefclk = True
@@ -36,8 +57,8 @@ class SharedQPLL(LiteXModule):
             eth_refclksel = 0b010 if with_pcie else 0b001
         qpll_eth_settings = QPLLSettings(
             refclksel  = eth_refclksel,
-            fbdiv      = 4,
-            fbdiv_45   = {125e6: 5, 156.25e6 : 4}[eth_refclk_freq],
+            fbdiv      = eth_fbdiv,
+            fbdiv_45   = eth_fbdiv_45,
             refclk_div = 1,
         )
 
@@ -90,6 +111,18 @@ class SharedQPLL(LiteXModule):
             )
             self.channel_map[config_items[0][0]] = 0
             self.channel_map[config_items[1][0]] = 1
+
+    @staticmethod
+    def get_eth_dividers(refclk_freq, linerate):
+        """(fbdiv, fbdiv_45) of the Ethernet QPLL for a reference and a line rate."""
+        dividers = ETH_QPLL_DIVIDERS.get((refclk_freq, linerate), None)
+        if dividers is None:
+            refclks = [f"{r/1e6:g} MHz" for r, l in ETH_QPLL_DIVIDERS if l == linerate]
+            raise ValueError(f"Ethernet QPLL: no divider setting for a {refclk_freq/1e6:g} MHz "
+                f"reference at {linerate/1e9:g} Gb/s (references: {', '.join(refclks) or 'none'}).")
+        fbdiv, fbdiv_45 = dividers
+        assert refclk_freq*fbdiv*fbdiv_45 == ETH_QPLL_VCO_FREQS[linerate]
+        return dividers
 
     def enable_pll_refclk(self):
         if self.uses_gtgrefclk:
