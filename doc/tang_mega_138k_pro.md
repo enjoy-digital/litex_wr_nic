@@ -281,6 +281,32 @@ At 2500BASE-X, same setup: TCP 2.35 Gb/s one way, 1.42 Gb/s each way at the same
 frames dropped because the RX ring was full), UDP without loss at 900 Mb/s, 1 GB identical each way. An earlier
 revision was also linked with the Acorn at 2500BASE-X: both links up, no CRC error.
 
+### SFP modules
+
+`--with-sfp-i2c` gives the host access to the modules of the SFP cages (only to them: the clock generators on the
+other channels of the dock's multiplexer can't be selected). `tools/sfp_i2c.py` shows their vendor, part and type,
+read here from a DAC (MikroTik S+DA001) and a copper module (10Gtek ASF-GE-T):
+
+```sh
+sudo python3 tools/sfp_i2c.py --csr-csv csr.csv --sfp 1               # Vendor, part, type.
+sudo python3 tools/sfp_i2c.py --csr-csv csr.csv --sfp 1 --phy 2 3 27  # Registers of a copper module's PHY.
+```
+
+Many copper modules are set to 1000BASE-X and only do 1000 Mb/s. If their PHY is a Marvell 88E1111 (registers 2 and 3:
+`0x0141`, `0x0cc2`) that answers over I2C, it can be set to SGMII, which `--sfp-phy 1000basex` detects, for 10, 100 and
+1000 Mb/s. The module forgets it when it loses its power:
+
+```sh
+W="sudo python3 tools/sfp_i2c.py --csr-csv csr.csv --sfp 1 --phy-write"
+$W 27 0x9084 # SGMII to the board (0x9088: 1000BASE-X).
+$W 0 0x9140  # Reset, to apply it. It also clears register 4.
+$W 4 0x0141  # 10 and 100 Mb/s full duplex (register 9 already has 1000 Mb/s).
+$W 0 0x1340  # Restart the autonegotiation.
+```
+
+Tested with the ASF-GE-T on SFP1 and a USB adapter (AX88179), TCP sent/received: 94.1/94.1 Mb/s at 100 Mb/s and
+9.38/9.26 Mb/s at 10 Mb/s through a D-Link 10/100 switch, 941/897 Mb/s at 1000 Mb/s with a direct cable; no CRC error.
+
 ### PCIe resets
 
 PERST# resets the PCIe controller and the `pcie` clock domain, not the rest of the NIC: sys is only

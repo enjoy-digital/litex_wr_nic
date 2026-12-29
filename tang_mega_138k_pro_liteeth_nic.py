@@ -56,15 +56,17 @@ import os
 import re
 
 from migen import *
+from migen.fhdl.specials import Tristate
 from migen.genlib.cdc import MultiReg
 from migen.genlib.resetsync import AsyncResetSynchronizer
 
 from litex.gen import *
 
-from litex.build.generic_platform import Pins, IOStandard
+from litex.build.generic_platform import IOStandard, Pins, Subsignal
 from litex.build.io import DDROutput
 
-from litex.soc.interconnect.csr import CSRStatus
+from litex.soc.interconnect.csr import CSRStatus, CSRStorage
+from litex.soc.cores.bitbang import I2CMaster
 from litex.soc.cores.clock.gowin_gw5a import GW5APLL
 from litex.soc.cores.freqmeter import FreqMeter
 from litex.soc.integration.builder import Builder
@@ -296,6 +298,40 @@ TANG_SFP_PHYS  = {
     "5gbaser"   : (GW5_5GBASER,   True,  "5GBASE-R"),
     "10gbaser"  : (GW5_10GBASER,  True,  "10GBASE-R"),
 }
+
+# Dock SFP I2C --------------------------------------------------------------------------------------
+
+_dock_i2c_io = [
+    ("dock_i2c", 0,
+        Subsignal("scl", Pins("K25")),
+        Subsignal("sda", Pins("K26")),
+        IOStandard("LVCMOS33")
+    ),
+    ("dock_i2c_sel", 0, Pins("N19 P19 P26"), IOStandard("LVCMOS33")),
+]
+
+class DockSFPI2C(LiteXModule):
+    """Bit-banged I2C to the modules in the SFP cages (EEPROM at 0x50, PHY of a copper module at 0x56).
+
+    The dock's 8-way multiplexer has SFP0 and SFP1 on its channels 0 and 1. The clock generators that feed
+    the SerDes are on other channels (MS5351 PLL0 on 3): they can't be selected here.
+    """
+    def __init__(self, platform):
+        platform.add_extension(_dock_i2c_io)
+        self.sel = CSRStorage(1, description="SFP cage.")
+        self.i2c = I2CMaster(connect_pads=False)
+
+        # # #
+
+        pads = platform.request("dock_i2c")
+        w, r = self.i2c._w.fields, self.i2c._r.fields
+        self.specials += [
+            # I2C uses pull-ups: only drive low.
+            Tristate(pads.scl, o=0, i=r.scl, oe=~w.scl),
+            Tristate(pads.sda, o=0, i=r.sda, oe=w.oe & ~w.sda),
+        ]
+        self.comb += platform.request("dock_i2c_sel").eq(self.sel.storage)
+
 # Default --timing-margin (%), for the line standards built with one.
 TANG_TIMING_MARGINS = {"5gbaser": 6, "10gbaser": 4}
 
@@ -304,7 +340,7 @@ class BaseSoC(LiteXWRNICSoC):
     def __init__(self, eth_ports="sfp0", sfp_phy=SFP_PHY_DEFAULT, with_pcie=False, sys_clk_freq=None,
         pcie_serdes_csr=None, with_pcie_analyzer=False, analyzer_csv="analyzer.csv",
         with_spi_flash=False, eth_rx_slots=4, eth_tx_slots=4, with_rx_header=True, with_events=False,
-        with_prbs=False, with_traffic_tester=False):
+        with_prbs=False, with_traffic_tester=False, with_sfp_i2c=False):
         # Ethernet ports: SFP cages (Q1 lanes, LiteEth BASE-X) then the RJ45 port (RGMII PHY).
         board     = "the Tang Mega 138K Pro"
         eth_ports = parse_eth_ports(eth_ports, TANG_ETH_PORTS, board=board)
@@ -393,6 +429,10 @@ class BaseSoC(LiteXWRNICSoC):
             # Gowin only places an output buffer (OBUF/TBUF) on RECONFIG_N.
             self.specials += Instance("TBUF", i_I=0, i_OEN=~self.reload.active,
                 o_O=platform.request("reconfig_n"))
+
+        # SFP I2C ----------------------------------------------------------------------------------
+        if with_sfp_i2c:
+            self.sfp_i2c = DockSFPI2C(platform)
 
         # Ethernet PHY -----------------------------------------------------------------------------
         if eth_phy == "rgmii":
@@ -614,6 +654,8 @@ def main():
              "(tools/tang_flash.py), for a board in a PCIe slot.")
     parser.add_argument("--with-prbs", action="store_true",
         help="PRBS31 generator and error counter in the 5gbaser/10gbaser PHYs (ethphyN_control/rx_prbs_errors).")
+    parser.add_argument("--with-sfp-i2c", action="store_true",
+        help="I2C access to the SFP modules, to identify them (tools/sfp_i2c.py).")
     add_traffic_tester_argument(parser)
     parser.add_argument("--sys-clk-freq", default=None, type=float,
         help="System clock frequency (default: 50 MHz, 75 MHz with --with-pcie).")
@@ -638,7 +680,7 @@ def main():
             with_pcie_analyzer=args.with_pcie_analyzer, with_spi_flash=args.with_spi_flash,
             eth_rx_slots=args.eth_rx_slots, eth_tx_slots=args.eth_tx_slots,
             with_rx_header=not args.no_rx_header, with_events=args.with_events, with_prbs=args.with_prbs,
-            with_traffic_tester=args.with_traffic_tester,
+            with_traffic_tester=args.with_traffic_tester, with_sfp_i2c=args.with_sfp_i2c,
             analyzer_csv=os.path.join(args.output_dir or ".", "analyzer.csv"))
     except ValueError as e:
         parser.error(str(e))

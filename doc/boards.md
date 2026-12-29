@@ -142,8 +142,13 @@ detects SGMII and follows the speed of the module (`ethphyN_pcs_status`: bit 0 l
 shows the speed ([link state](nic_driver.md#link-state)). Needs LiteEth with the SGMII 10/100 fixes. Tested between two Acorns (DAC on
 SFP0, a bench image where one of them announces the speed as an SGMII module does), TCP each way: 941, 94 and
 9.1-9.3 Mb/s, frames of all sizes both ways without loss (333000 at 100 Mb/s each way, 22600 at 10 Mb/s). **Not tested with
-an SGMII module**: the two copper modules of the bench use 1000BASE-X (941 Mb/s each way). In a PCIe slot, the
-modules did not answer on the `sfp_i2c` pins, which are on the SMBus of the host's slots there.
+an SGMII module on the Acorn**: the two copper modules of the bench (10Gtek ASF-GE-T) use 1000BASE-X (941 Mb/s each way).
+Set to SGMII over I2C, one of them works at 10, 100 and 1000 Mb/s in the
+[Tang](tang_mega_138k_pro.md#sfp-modules). In a PCIe slot, the modules did not answer on the Acorn's `sfp_i2c` pins,
+which are on the SMBus of the host's slots there.
+
+The link partner has to negotiate (Clause 37): a DAC to a port of an UniFi US-16-XG switch at "Fixed 1 Gbps" has no
+link. A copper module to one of its RJ45 ports works (941 Mb/s each way with a Tang at 10 Gb/s on the same switch).
 `eth_phy_status` shows whether the reference PLL, the shared QPLL and the GTPs
 completed their initialization.
 
