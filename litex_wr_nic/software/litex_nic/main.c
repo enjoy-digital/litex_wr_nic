@@ -1312,6 +1312,9 @@ static int liteeth_init(struct litex_nic_device *litex_nic_dev, int index)
 	/* Set the device structure in the network device */
 	SET_NETDEV_DEV(netdev, &pdev->dev);
 
+	/* Port number: without it, udev wants the same name for all the ports of a board */
+	netdev->dev_port = index;
+
 	/* Get the private data associated with the network device */
 	liteeth_priv = netdev_priv(netdev);
 	liteeth_priv->netdev = netdev;

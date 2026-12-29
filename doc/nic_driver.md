@@ -65,6 +65,11 @@ The default MAC addresses are `10:e2:d5:01:<board>:<port>`, with the boards of a
 they start. Boards in different hosts so have the same ones: on a common network, set another address on
 all but one of the hosts, e.g. `ip link set dev litexnic0 address 02:00:00:00:00:01`.
 
+The driver names the interfaces `litexnicN`, in the order they start. Distributions with udev's predictable names rename
+them after their PCIe slot and port, e.g. `enp1s0`, `enp1s0d1` and `enp1s0d2` for the three ports of the board
+at `01:00.0`. A name that the host already gives to another interface (`set-name` of netplan, for example) can clash with
+these: choose one that is not of this form.
+
 After an image change, `./rescan.py` (in `litex_wr_nic/software`) removes the boards of both drivers from the
 PCIe bus, finds them again and loads the driver (`--driver litepcie` for the other one).
 
