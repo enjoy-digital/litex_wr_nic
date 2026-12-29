@@ -214,3 +214,55 @@ def test_rx_gearbox(idle, slip):
         yield ref.slip.eq(prng.random() < slip)
     beats = _compare(ref, new, ["input", "input_valid", "slip"], [("data", True), ("header", True)], 5000, drive)
     assert beats > 3000
+
+def test_tx_gearbox_output_register():
+    # Same words, one cycle later.
+    prng = random.Random(7)
+    ref, new = GW5BASERTXGearbox(), GW5BASERTXGearbox()
+    replace_logic(new, FastTXGearbox(new, output_register=True))
+    class DUT(Module):
+        def __init__(self):
+            self.submodules += ref, new
+            self.output = Signal(64)
+            self.sync += self.output.eq(ref.output)
+            self.comb += [new.data.eq(ref.data), new.header.eq(ref.header)]
+    dut = DUT()
+    words = set()
+    def gen():
+        for _ in range(3300):
+            yield ref.data.eq(prng.getrandbits(64))
+            yield ref.header.eq(prng.getrandbits(2))
+            yield
+            assert (yield ref.ce) == (yield new.ce)
+            assert (yield dut.output) == (yield new.output)
+            words.add((yield new.output))
+    run_simulation(dut, gen())
+    assert len(words) > 3200
+
+@pytest.mark.parametrize("idle", [0, 0.3])
+@pytest.mark.parametrize("slip", [0, 0.05])
+def test_rx_gearbox_input_register(idle, slip):
+    # Same blocks as with the input words one cycle later.
+    prng = random.Random(8)
+    ref, new = GW5BASERRXGearbox(), GW5BASERRXGearbox()
+    replace_logic(new, FastRXGearbox(new, input_register=True))
+    class DUT(Module):
+        def __init__(self):
+            self.submodules += ref, new
+            self.sync += [ref.input.eq(new.input), ref.input_valid.eq(new.input_valid)]
+            self.comb += ref.slip.eq(new.slip)
+    beats = [0]
+    def gen():
+        for _ in range(5000):
+            yield new.input.eq(prng.getrandbits(64))
+            yield new.input_valid.eq(prng.random() >= idle)
+            yield new.slip.eq(prng.random() < slip)
+            yield
+            ce = (yield ref.ce)
+            assert ce == (yield new.ce)
+            beats[0] += ce
+            if ce:
+                assert (yield ref.data)   == (yield new.data)
+                assert (yield ref.header) == (yield new.header)
+    run_simulation(DUT(), gen())
+    assert beats[0] > 3000

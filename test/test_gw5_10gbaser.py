@@ -344,14 +344,16 @@ def test_prbs31_errors():
         for _ in range(200):
             yield
         yield phy.rx_prbs31_enable.eq(1)
-        for bits in (0, 1 << 5, (1 << 40) | (1 << 3), 0b111):
+        # First count: a slip requested before the checker was enabled can add errors, according to
+        # the phase of the blocks. Then, no more error without flipped bits.
+        for bits in (0, 0, 1 << 5, (1 << 40) | (1 << 3), 0b111):
             yield from flip(bits)
             for _ in range(200):
                 yield
             counts.append((yield phy.rx_prbs_errors))
 
     run_simulation(dut, {"eth_tx": generator()}, clocks=CLOCKS)
-    assert counts == [0, 3, 9, 18]
+    assert [count - counts[0] for count in counts] == [0, 0, 3, 9, 18]
 
 
 def test_link_down_without_a_recovered_clock():

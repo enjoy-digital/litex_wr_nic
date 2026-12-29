@@ -344,9 +344,16 @@ class FastTXGearbox(LiteXModule):
     """LiteEth's GW5BASERTXGearbox for 161 MHz on GW5: same behavior, but the shift of the window is
     enabled by copies of ce (always equal to offset > 4), instead of a compare on the offset.
 
-    ces: more copies of ce, for the logic before the gearbox."""
-    def __init__(self, gearbox, ncopies=1):
+    ces: more copies of ce, for the logic before the gearbox.
+    output_register: one more register on the output, one cycle later: the register that drives the
+    transceiver can then be placed next to it, far from the gearbox."""
+    def __init__(self, gearbox, ncopies=1, output_register=False):
         ce      = gearbox.ce
+        output  = gearbox.output
+        if output_register:
+            output = Signal(64)
+            output.attr.add(("syn_preserve", 1))
+            self.sync += gearbox.output.eq(output)
         self.ces = ces = Signal(ncopies)
         ces.attr.add(("syn_preserve", 1))
         loads   = Signal(4) # Copies of ce.
@@ -368,18 +375,26 @@ class FastTXGearbox(LiteXModule):
             [If(loads[n], window[33*n:33*(n + 1)].eq(shifted[33*n:33*(n + 1)])) for n in range(4)],
             Case(offset[3:], {n: coarse.eq(padded[8*n:8*n + 71]) for n in range(9)}),
             fine.eq(offset[:3]),
-            Case(fine, {n: gearbox.output.eq(coarse[n:n + 64]) for n in range(8)}),
+            Case(fine, {n: output.eq(coarse[n:n + 64]) for n in range(8)}),
         ]
 
 class FastRXGearbox(LiteXModule):
     """LiteEth's GW5BASERRXGearbox for 161 MHz on GW5: same behavior, with one small adder on the
     offset instead of two and a multiplexer.
 
-    ces: more copies of ce, for the logic after the gearbox."""
-    def __init__(self, gearbox, ncopies=1):
+    ces: more copies of ce, for the logic after the gearbox.
+    input_register: one more register on the input, one cycle later: the register that samples the
+    transceiver can then be placed next to it, far from the gearbox."""
+    def __init__(self, gearbox, ncopies=1, input_register=False):
         self.ces = ces = Signal(ncopies)
         ces.attr.add(("syn_preserve", 1))
+        data    = gearbox.input
         valid   = gearbox.input_valid
+        if input_register:
+            data, valid = Signal(64), Signal(reset=1) # As input_valid.
+            for signal in [data, valid]:
+                signal.attr.add(("syn_preserve", 1))
+            self.sync += [data.eq(gearbox.input), valid.eq(gearbox.input_valid)]
         window  = Signal(192)
         offset  = Signal(7)
         output  = Signal()
@@ -396,7 +411,7 @@ class FastRXGearbox(LiteXModule):
         self.sync += [
             slip.eq((slip | gearbox.slip) & ~valid),
             If(valid,
-                window.eq(Cat(window[64:], gearbox.input)),
+                window.eq(Cat(window[64:], data)),
                 # + 2 with a block, - 64 without.
                 offset.eq(offset[:6] + Cat(slip | gearbox.slip, output)),
                 Case(offset[3:6], {n: coarse.eq(window[8*n:8*n + 73]) for n in range(8)}),
@@ -450,8 +465,8 @@ def add_baser_pipelining(phy):
     )
 
     # Gearboxes.
-    tx_gearbox = FastTXGearbox(pma.tx_gearbox, ncopies=2)
-    rx_gearbox = FastRXGearbox(pma.rx_gearbox, ncopies=2)
+    tx_gearbox = FastTXGearbox(pma.tx_gearbox, ncopies=2, output_register=True)
+    rx_gearbox = FastRXGearbox(pma.rx_gearbox, ncopies=2, input_register=True)
     replace_logic(pma.tx_gearbox, tx_gearbox)
     replace_logic(pma.rx_gearbox, rx_gearbox)
     # A copy of the block enables for each large user.
