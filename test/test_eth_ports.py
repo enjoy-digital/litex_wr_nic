@@ -74,6 +74,23 @@ def test_eth_port_arguments():
 
 # Acorn LiteEth NIC --------------------------------------------------------------------------------
 
+@pytest.mark.parametrize("sfp_phy,sgmii", [("1000basex", True), ("2500basex", False)])
+def test_acorn_liteeth_nic_sgmii_status(tmp_path, sfp_phy, sgmii):
+    """1000BASE-X: status of the copper modules (SGMII, speed), and MAC gap of their speed."""
+    r = _run_fresh("acorn_liteeth_nic.py", f"""
+from litex.soc.integration.builder import Builder
+with contextlib.redirect_stdout(io.StringIO()):
+    soc = target.BaseSoC(sfp_phy={sfp_phy!r})
+    Builder(soc, output_dir={str(tmp_path)!r}, compile_software=False).build(run=False)
+print(json.dumps(dict(
+    csrs = [[csr.name for csr in soc.csr_regions[f"ethphy{{n}}"].obj] for n in range(2)],
+    gap  = [getattr(phy, "tx_gap_cycles", None) is not None for phy in soc.ethphys],
+)))
+""")
+    assert [("pcs_status" in csrs) for csrs in r["csrs"]] == [sgmii]*2
+    assert r["gap"] == [sgmii]*2
+
+
 @pytest.mark.parametrize("kwargs,ports,polarity_csr,phys", [
     (dict(),                                        ["sfp0", "sfp1"], False, ["A7_1000BASEX"]*2),
     (dict(sfp_phy="2500basex"),                     ["sfp0", "sfp1"], False, ["A7_2500BASEX32"]*2),
