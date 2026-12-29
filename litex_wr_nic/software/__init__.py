@@ -10,13 +10,21 @@ import subprocess
 
 # Generic PCIe Utilities ---------------------------------------------------------------------------
 
-def get_pcie_device_id(vendor, device):
+def get_pcie_device_ids(vendor, device):
+    """PCI addresses of all the boards with these IDs."""
     try:
         lspci_output = subprocess.check_output(["lspci", "-d", f"{vendor}:{device}"]).decode()
-        device_id = lspci_output.split()[0]
-        return device_id
-    except:
-        return None
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [line.split()[0] for line in lspci_output.splitlines() if line.strip()]
+
+def get_pcie_device_id(vendor, device):
+    device_ids = get_pcie_device_ids(vendor, device)
+    return device_ids[0] if device_ids else None
+
+def get_pcie_device_driver(device_id):
+    path = f"/sys/bus/pci/devices/0000:{device_id}/driver"
+    return os.path.basename(os.readlink(path)) if os.path.islink(path) else None
 
 def remove_pcie_device(device_id, driver="litepcie"):
     if not device_id:
