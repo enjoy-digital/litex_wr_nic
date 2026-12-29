@@ -76,8 +76,10 @@ def main():
         for ext in ('bram', 'bin', 'boot'):
             shutil.copy2(firmware / ('spec_a7_wrc.' + ext), output / ('spec_a7_wrc.' + ext))
         command = [BOARDS[args.board][0],
-            '--build', '--skip-firmware-build', '--skip-software-headers', '--wr-cpu-type', 'urv',
+            '--build', '--skip-firmware-build', '--wr-cpu-type', 'urv',
             '--wr-cpu-memory', 'private', '--output-dir', str(output)]
+        if args.board != 'acorn': # The Acorn's driver has no headers.
+            command.append('--skip-software-headers')
         if args.board == 'acorn':
             command += ['--wr-refclk-tuning', args.wr_refclk_tuning]
         if args.pll_trace_decimation:
