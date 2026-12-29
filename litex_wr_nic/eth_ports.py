@@ -11,7 +11,7 @@ interface order (ethmac0, ethmac1...). Each target accepts the connectors its bo
 
 --sfp-phy: the line standard of the SFP cages (all of them: on the supported boards, the SFP cages
 of one NIC share a transceiver PLL or SerDes configuration). Default 1000basex. RJ45 ports are
-RGMII (1 Gb/s only) and take no option.
+RGMII (10/100/1000 Mb/s, the speed of the link) and take no option.
 """
 
 # SFP Line Standards -------------------------------------------------------------------------------

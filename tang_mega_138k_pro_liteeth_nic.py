@@ -16,7 +16,7 @@ Ethernet interface. `--eth-ports rj45` checks the dock's RJ45 port (RGMII PHY) t
 
 Ethernet ports (`--eth-ports`, one NIC interface each, in this order): `sfp0` and/or `sfp1` (SFP
 cages, Q1 lanes 0/1, line standard `--sfp-phy`: 1000basex by default, 2500basex, 5gbaser or
-10gbaser), then `rj45` (RGMII, 1 Gb/s only). Default: `sfp0`. Several ports need `--with-pcie`.
+10gbaser), then `rj45` (RGMII, 10/100/1000 Mb/s). Default: `sfp0`. Several ports need `--with-pcie`.
 
 PCIe NIC (`--with-pcie`): the dock's PCIe x4 edge (Gowin hard controller, LitePCIe GW5APCIEPHY)
 carries a LiteEth MAC on an SFP port (default) or the RJ45 port to the host, with the NIC driver of
@@ -42,7 +42,8 @@ cages at 2500BASE-X (gw5_2500basex.py), `--sfp-phy 10gbaser` or `5gbaser` at 10G
 (gw5_10gbaser.py), from the dock's second reference clock (MS5351 PLL1, 125 MHz on Q1 REFCLK0);
 ethphyN_status then gives the PCS block lock and link, ethphyN_serdes_status the PLL/CDR locks.
 `rj45` after SFP ports (PCIe only) adds the RJ45 port as the last NIC interface (e.g. ethphy2 after both SFP cages),
-its receive clock in rj45_rx_clk_freq.
+its receive clock in rj45_rx_clk_freq. The RJ45 port follows the speed (10, 100 or 1000 Mb/s, full duplex only) that its
+PHY negotiated and reports between the frames (ethphyN_rx_inband_status: link, speed, duplex).
 
 --build fails when the place and route timing report has violations: such an image can
 lose PCIe and UARTBone, and so the ways to rewrite the flash of a board in a slot.
@@ -398,6 +399,7 @@ class BaseSoC(LiteXWRNICSoC):
                 pads       = platform.request("eth"),
                 tx_delay   = 2e-9,
                 rx_delay   = 2e-9,
+                with_dynamic_link = True, # 10/100/1000 Mb/s.
             )
             self.ethphys = [self.ethphy]
             if not with_pcie: # Else done by add_pcie_nic.
@@ -440,6 +442,7 @@ class BaseSoC(LiteXWRNICSoC):
                     pads       = platform.request("eth"),
                     tx_delay   = 2e-9,
                     rx_delay   = 2e-9,
+                    with_dynamic_link = True, # 10/100/1000 Mb/s.
                 )
                 self.add_module(name=f"ethphy{len(self.ethphys)}", module=ethphy)
                 self.ethphys.append(ethphy)

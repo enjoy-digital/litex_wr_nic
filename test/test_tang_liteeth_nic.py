@@ -214,6 +214,7 @@ print(json.dumps(dict(
     q1      = soc.pcie_phy.q1_lanes,
     csr_aw  = soc.csr.address_width,
     ephy    = any(isinstance(s, target.Instance) and s.of == "CLKDIV" for s in soc.crg._fragment.specials),
+    speeds  = [hasattr(phy, "link_state_rx") for phy in soc.ethphys],
 )))
 """)
     nsfps = 2 if isinstance(sfp, list) else 1
@@ -225,8 +226,9 @@ print(json.dumps(dict(
     assert r["twice"] == 0 # A module registered twice has a second set of CSRs, not connected.
     assert r["q1"] == (sfp if isinstance(sfp, list) else [sfp])
     assert r["csr_aw"] == 15
-    # The RJ45 PHY takes its 25 MHz reference from the FPGA.
+    # The RJ45 PHY takes its 25 MHz reference from the FPGA, and its MAC follows the speed of the link.
     assert r["ephy"]
+    assert r["speeds"] == [False]*nsfps + [True]
     if nsfps == 2:
         assert r["mem_map"] == {"ethmac0": 0x2_0000, "ethmac1": 0x4_0000, "ethmac2": 0x6_0000}
 
@@ -569,6 +571,20 @@ def test_rgmii_link_check_measures_the_receive_clock():
     soc = target.BaseSoC(eth_ports="rj45")
     assert hasattr(soc, "rx_clk_freq") and not hasattr(soc, "tx_clk_freq")
     assert not hasattr(soc, "pcie_phy")
+
+
+def test_rj45_port_follows_the_speed_of_the_link(tmp_path):
+    r = _run_fresh(f"""
+soc = target.BaseSoC(eth_ports="rj45", with_pcie=True)
+soc.platform.output_dir = {str(tmp_path)!r}
+soc.finalize()
+print(json.dumps(dict(
+    csrs = [csr.name for csr in soc.csr_regions["ethphy"].obj],
+    gap  = soc.ethphy.tx_gap_cycles is soc.ethphy.tx_gap.cycles,
+)))
+""")
+    assert "rx_inband_status" in r["csrs"] # Link, speed and duplex, for the checks on hardware.
+    assert r["gap"] # The MAC counts the gap between two frames in cycles of the speed.
 
 
 def test_pcie_options_need_pcie(tmp_path):

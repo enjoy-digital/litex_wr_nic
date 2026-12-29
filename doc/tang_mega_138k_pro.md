@@ -246,6 +246,15 @@ LiteEth `GW5_1000BASEX`, 100 MHz Q1 REFCLK1) next to the PCIe x4 on Q0:
   (`--eth-ports sfp0,sfp1,rj45`: three MACs and DMAs, PHYs `ethphy0`-`ethphy2`,
   the RJ45 PHY's receive clock in `rj45_rx_clk_freq`). Timing is
   tight: try the placement options.
+- The RJ45 port works at 10, 100 or 1000 Mb/s, full duplex only. The gateware
+  follows the speed that the PHY negotiated and reports between the frames
+  (RGMII in-band status, `ethphyN_rx_inband_status`: bit 0 link, bits 1-2 speed
+  (0: 10, 1: 100, 2: 1000 Mb/s), bit 3 full duplex); a PHY that reports no link
+  leaves it at the last speed, 1000 Mb/s after a reset. The driver doesn't know
+  the speed: Linux shows none, and the link always up. Tested on hardware
+  with a USB adapter (AX88179), `--eth-ports rj45`, TCP sent/received: 941/897,
+  94.0/94.1 and 9.4/9.2 Mb/s, copies identical each way, both directions at
+  once, 19 random speed changes, interface down/up under traffic at 10 Mb/s.
 
 - `--sfp-phy 2500basex` (with `--eth-ports sfp0,sfp1`) runs both cages at 2500BASE-X
   (`litex_wr_nic/gateware/gw5_2500basex.py`). The lanes run at 3.125 Gb/s in raw
@@ -263,8 +272,10 @@ error, 9 of 21 million frames dropped because the RX ring was full), UDP without
 way, interface down/up under traffic. Timing met with `--place-option 2`, with little margin (sys at 75.01 MHz). The
 SFP ports gave the same results with `--eth-ports sfp0,sfp1,rj45` (`--place-option 3`, sys at 75.07 MHz).
 
-The RJ45 port was tested with traffic with an earlier revision only (1000BASE-T to a USB adapter: TCP 704 Mb/s sent, 897 Mb/s
-received). With this one, its PHY had its clock but no link: the cable was probably unplugged.
+With both SFP ports at 10GBASE-R and the RJ45 port (`--eth-ports sfp0,sfp1,rj45 --sfp-phy 10gbaser`), only
+`--place-option 2` met timing (1 and 3 failed). SFP0 to SFP1: TCP 2.9 Gb/s one way, 1.4 Gb/s each way at the same
+time; RJ45 as above at 10, 100 and 1000 Mb/s. All three ports at once: copies over the RJ45 port identical at each
+speed, no CRC error, about 5000 frames dropped on the SFP ports in 50 s because the RX ring was full.
 
 At 2500BASE-X, same setup: TCP 2.35 Gb/s one way, 1.42 Gb/s each way at the same time (60 s, no CRC error; 0.4 % of the
 frames dropped because the RX ring was full), UDP without loss at 900 Mb/s, 1 GB identical each way. An earlier
